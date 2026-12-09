@@ -91,41 +91,54 @@ class ClaudeEngine:
         cost = 0.0
         stop: str | None = None
         container_id: str | None = None
-        for _ in range(MAX_REQUESTS):
-            kwargs = dict(base, messages=list(messages))
-            if container_id:
-                kwargs["container"] = container_id
-            msg = await self.client.messages.create(**kwargs)
-            blocks += list(msg.content)
-            u = usage_from_sdk(msg.usage)
-            usage += u
-            cost += usage_cost(u)  # por petición: la tarifa alta depende de cada una
-            stop = msg.stop_reason
-            cid = getattr(getattr(msg, "container", None), "id", None)
-            if cid:
-                container_id = cid
-            if stop != "pause_turn":
-                break
-            messages.append({"role": "assistant", "content": msg.content})
-        return self._parse(blocks, usage, cost, stop)
+        try:
+            for _ in range(MAX_REQUESTS):
+                kwargs = dict(base, messages=list(messages))
+                if container_id:
+                    kwargs["container"] = container_id
+                msg = await self.client.messages.create(**kwargs)
+                blocks += list(msg.content)
+                u = usage_from_sdk(msg.usage)
+                usage += u
+                cost += usage_cost(u)  # por petición: la tarifa alta depende de cada una
+                stop = msg.stop_reason
+                cid = getattr(getattr(msg, "container", None), "id", None)
+                if cid:
+                    container_id = cid
+                if stop != "pause_turn":
+                    break
+                messages.append({"role": "assistant", "content": msg.content})
+            return self._parse(blocks, usage, cost, stop)
+        except Exception as e:
+            # Lo ya cobrado no se pierde: el runner lo lee para registrar el gasto de la falla.
+            e.partial_cost_usd = cost
+            e.partial_usage = usage
+            raise
 
     @staticmethod
     def _parse(blocks: list, usage: Usage, cost: float, stop: str | None) -> RunResult:
         text: list[str] = []
+        gap = False  # hubo un bloque que no es texto desde el último texto
         results: list[dict] = []
         cited: list[dict] = []
         search_errors: list[str] = []
         search_idx = -1
         for b in blocks:
             if b.type == "text":
+                # La API parte una respuesta con citas en varios bloques contiguos: se pegan sin corte.
+                if text and gap:
+                    text.append("\n\n")
+                gap = False
                 text.append(b.text)
                 for c in getattr(b, "citations", None) or []:
                     url = getattr(c, "url", None)
                     if url:
                         cited.append({"url": url, "domain": registrable_domain(url), "title": getattr(c, "title", None)})
             elif b.type == "server_tool_use":
+                gap = True
                 search_idx += 1
             elif b.type == "web_search_tool_result":
+                gap = True
                 content = b.content
                 if isinstance(content, list):
                     for pos, r in enumerate(content):
@@ -133,7 +146,7 @@ class ClaudeEngine:
                                         "domain": registrable_domain(r.url), "title": r.title})
                 else:
                     search_errors.append(getattr(content, "error_code", None) or str(content))
-        return RunResult(text="\n".join(text), results=results, cited=cited, usage=usage, cost_usd=cost,
+        return RunResult(text="".join(text), results=results, cited=cited, usage=usage, cost_usd=cost,
                          stop_reason=stop, search_errors=search_errors)
 
 

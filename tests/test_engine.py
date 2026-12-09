@@ -5,7 +5,7 @@ import pytest
 
 from app.config import Settings
 from app.engine import ClaudeEngine, ReplayEngine, ReplayMiss, RunRequest, RunResult, make_engine
-from app.pricing import Usage
+from app.pricing import Usage, usage_cost
 from tests.fakes import B, fake_client, fake_message
 
 
@@ -126,3 +126,66 @@ def test_run_result_json_roundtrip():
                   brands=[{"brand": "x", "raw": "X", "label": "recommended", "rank": 1}])
     d = json.loads(json.dumps(r.to_json()))
     assert RunResult.from_json(d) == r
+
+
+async def test_long_prompt_rate_applies_per_request_not_to_the_sum():
+    # Dos peticiones de 60k: ninguna pasa de 100k, aunque la suma (120k) sí.
+    p1 = fake_message([B(type="server_tool_use")], "pause_turn", inp=60_000, out=1_000, searches=1)
+    p2 = fake_message([B(type="text", text="ok", citations=None)], "end_turn", inp=60_000, out=1_000, searches=1)
+    r = await _engine(fake_client([p1, p2])).run(RunRequest("q", "B0", 0))
+    assert r.usage == Usage(120_000, 2_000, 2)
+    low_rate = 2 * (60_000 * 0.10e-6 + 1_000 * 0.50e-6 + 0.01)
+    assert r.cost_usd == pytest.approx(low_rate)
+    assert r.cost_usd != pytest.approx(usage_cost(r.usage))  # tarifa alta sobre la suma: 0.0825
+
+
+async def test_long_prompt_rate_applies_to_the_request_that_exceeds_100k():
+    p1 = fake_message([B(type="server_tool_use")], "pause_turn", inp=60_000, out=0)
+    p2 = fake_message([B(type="text", text="ok", citations=None)], "end_turn", inp=120_000, out=1_000)
+    r = await _engine(fake_client([p1, p2])).run(RunRequest("q", "B0", 0))
+    assert r.cost_usd == pytest.approx(60_000 * 0.10e-6 + 120_000 * 0.50e-6 + 1_000 * 2.50e-6)
+
+
+async def test_adjacent_text_blocks_join_without_breaks():
+    cite = [B(url="https://www.g2.com/x", title="G2")]
+    msg = fake_message([B(type="text", text="HubSpot is ", citations=None),
+                        B(type="text", text="a good CRM", citations=cite),
+                        B(type="text", text=" for small teams.", citations=None)], "end_turn")
+    r = await _engine(fake_client([msg])).run(RunRequest("q", "B0", 0))
+    assert r.text == "HubSpot is a good CRM for small teams."
+    assert [c["domain"] for c in r.cited] == ["g2.com"]
+
+
+async def test_text_around_a_search_block_is_separated_by_blank_line():
+    msg = fake_message([B(type="text", text="Let me check.", citations=None),
+                        B(type="server_tool_use"),
+                        B(type="web_search_tool_result", content=[B(url="https://a.com/x", title="A", page_age=None)]),
+                        B(type="text", text="Try HubSpot.", citations=None)], "end_turn")
+    r = await _engine(fake_client([msg])).run(RunRequest("q", "B0", 0))
+    assert r.text == "Let me check.\n\nTry HubSpot."
+
+
+async def test_text_is_not_prefixed_when_answer_starts_after_a_search_block():
+    msg = fake_message([B(type="server_tool_use"),
+                        B(type="web_search_tool_result", content=[]),
+                        B(type="text", text="Try HubSpot.", citations=None)], "end_turn")
+    r = await _engine(fake_client([msg])).run(RunRequest("q", "B0", 0))
+    assert r.text == "Try HubSpot."
+
+
+async def test_failure_after_a_billed_request_carries_partial_cost_and_usage():
+    p1 = fake_message([B(type="server_tool_use")], "pause_turn", inp=2_000, out=100, searches=1)
+    boom = RuntimeError("rate limited")
+    client = fake_client([p1, boom])
+    with pytest.raises(RuntimeError) as ei:
+        await _engine(client).run(RunRequest("q", "B0", 0))
+    assert ei.value is boom
+    assert ei.value.partial_cost_usd == pytest.approx(2_000 * 0.10e-6 + 100 * 0.50e-6 + 0.01)
+    assert ei.value.partial_usage == Usage(2_000, 100, 1)
+
+
+async def test_failure_on_first_request_has_zero_partial_cost():
+    client = fake_client([ValueError("bad")])
+    with pytest.raises(ValueError) as ei:
+        await _engine(client).run(RunRequest("q", "B0", 0))
+    assert ei.value.partial_cost_usd == 0.0 and ei.value.partial_usage == Usage()

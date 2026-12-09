@@ -10,7 +10,8 @@ PRICE_OUT_LONG = 2.50 / 1e6
 LONG_PROMPT = 100_000  # tokens de entrada por petición
 PRICE_SEARCH = 10 / 1000
 
-# Costo medio observado por corrida (incluye ~1 búsqueda con resultados en el contexto).
+# Costo medio estimado por corrida (incluye ~1 búsqueda con resultados en el contexto).
+# Las dos YA incluyen la extracción de marcas: no se les suma el costo de extraer otra vez.
 COST_RUN_SEARCH = 0.0165
 COST_RUN_NO_SEARCH = 0.0006
 

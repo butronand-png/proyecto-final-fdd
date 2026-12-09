@@ -32,7 +32,10 @@ class FakeMessages:
         self.calls.append(snap)
         if not self._replies:
             raise AssertionError("no more fake replies")
-        return self._replies.pop(0)
+        reply = self._replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def fake_client(replies):
