@@ -30,6 +30,7 @@ services:
     environment:
       DATABASE_URL: postgresql://app:app@db:5432/app
       REDIS_URL: redis://redis:6379/0
+      ENGINE_MODE: ${ENGINE_MODE:-replay}
     depends_on:
       db:
         condition: service_healthy
@@ -45,6 +46,7 @@ services:
     environment:
       DATABASE_URL: postgresql://app:app@db:5432/app
       REDIS_URL: redis://redis:6379/0
+      ENGINE_MODE: ${ENGINE_MODE:-replay}
     command: ["arq", "app.worker.WorkerSettings"]
     depends_on:
       db:

@@ -41,6 +41,18 @@ async def experiment_job(ctx: dict, exp_id: int) -> str:
     async with store.try_lock(exp_id) as acquired:
         if not acquired:
             return "busy"
+        exp = await store.get_experiment(exp_id)
+        if exp is None:
+            return "missing"
+        # Un experimento que quedó en curso con otro motor (p. ej. una prueba en replay) no se reanuda aquí:
+        # un worker en vivo lo correría, y lo pagaría, con las llamadas de otro modo.
+        worker_mode = ctx["settings"].engine_mode
+        if exp["status"] in ("queued", "running") and exp["engine_mode"] != worker_mode:
+            await store.set_status(
+                exp_id, "error",
+                error=(f"Engine mode mismatch: the experiment was created in {exp['engine_mode']} mode "
+                       f"and this worker runs in {worker_mode} mode."))
+            return "mode_mismatch"
         return await run_experiment(
             exp_id,
             store=store,

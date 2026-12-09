@@ -1,22 +1,67 @@
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
 
 import app.worker as w
 
 
 class LockStore:
-    def __init__(self, free): self.free = free
+    def __init__(self, free, exp=None):
+        self.free = free
+        self.exp = {"id": 7, "status": "queued", "engine_mode": "replay"} if exp is None else exp
+        self.statuses = []
     @asynccontextmanager
     async def try_lock(self, exp_id):
         yield self.free
+    async def get_experiment(self, exp_id): return self.exp or None
+    async def set_status(self, exp_id, status, *, phase=None, error=None):
+        self.statuses.append((exp_id, status, phase, error))
 
 
-async def test_job_skips_when_locked(monkeypatch):
+def _ctx(store, mode="replay"):
+    return {"settings": SimpleNamespace(engine_mode=mode), "engine": None, "extractor": None, "limiter": None,
+            "store": store}
+
+
+@pytest.fixture
+def calls(monkeypatch):
     called = []
     async def fake_run(exp_id, **kw): called.append(exp_id); return "done"
     monkeypatch.setattr(w, "run_experiment", fake_run)
-    base = {"settings": None, "engine": None, "extractor": None, "limiter": None}
-    assert await w.experiment_job({**base, "store": LockStore(False)}, 7) == "busy" and called == []
-    assert await w.experiment_job({**base, "store": LockStore(True)}, 7) == "done" and called == [7]
+    return called
+
+
+async def test_job_skips_when_locked(calls):
+    assert await w.experiment_job(_ctx(LockStore(False)), 7) == "busy" and calls == []
+    assert await w.experiment_job(_ctx(LockStore(True)), 7) == "done" and calls == [7]
+
+
+async def test_job_missing_experiment(calls):
+    store = LockStore(True, exp={})
+    assert await w.experiment_job(_ctx(store), 7) == "missing"
+    assert calls == [] and store.statuses == []
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+async def test_job_refuses_a_mode_mismatch(calls, status):
+    store = LockStore(True, exp={"id": 7, "status": status, "engine_mode": "replay"})
+    assert await w.experiment_job(_ctx(store, mode="live"), 7) == "mode_mismatch"
+    assert calls == []
+    assert store.statuses == [(7, "error", None, "Engine mode mismatch: the experiment was created in replay mode "
+                                                 "and this worker runs in live mode.")]
+
+
+async def test_job_runs_when_modes_match(calls):
+    store = LockStore(True, exp={"id": 7, "status": "running", "engine_mode": "live"})
+    assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done"
+    assert calls == [7] and store.statuses == []
+
+
+async def test_job_does_not_flag_a_finished_experiment_with_another_mode(calls):
+    store = LockStore(True, exp={"id": 7, "status": "done", "engine_mode": "replay"})
+    assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done"
+    assert calls == [7] and store.statuses == []  # run_experiment lo trata (devuelve sin repetir)
 
 
 def test_worker_settings_values():

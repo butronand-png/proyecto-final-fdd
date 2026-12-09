@@ -60,6 +60,35 @@ def _jsonb(value: Any) -> Jsonb | None:
     return None if value is None else Jsonb(value)
 
 
+DUMP_KEYS = ("public_token", "query", "brand", "brand_aliases", "competitors", "sources", "notes", "engine_mode",
+             "model", "tool_version", "est_cost_usd", "report", "is_public", "created_at", "finished_at")
+
+
+def validate_dump(dump: Any) -> None:
+    """Revisa que un volcado de `dump_experiment` esté completo y bien formado. Lanza `ValueError`."""
+    if not isinstance(dump, dict):
+        raise ValueError("each dump must be a JSON object")
+    for key in DUMP_KEYS:
+        if key not in dump:
+            raise ValueError(f"dump is missing the key {key!r}")
+    for key in ("public_token", "query", "engine_mode", "model", "tool_version", "created_at"):
+        if not isinstance(dump[key], str) or not dump[key]:
+            raise ValueError(f"dump key {key!r} must be a non-empty string")
+    for key in ("brand_aliases", "competitors", "sources", "notes"):
+        if not isinstance(dump[key], list):
+            raise ValueError(f"dump key {key!r} must be a list")
+    if not isinstance(dump["report"], dict):
+        raise ValueError("dump key 'report' must be an object")
+    if not isinstance(dump["is_public"], bool):
+        raise ValueError("dump key 'is_public' must be true or false")
+    for key in ("created_at", "finished_at"):
+        if dump[key] is not None:
+            try:
+                datetime.fromisoformat(dump[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"dump key {key!r} is not an ISO date") from None
+
+
 SCHEMA_LOCK_KEYS = (7301, 1)  # dos int4 para pg_advisory_xact_lock(int4, int4)
 
 
@@ -232,6 +261,17 @@ class Store:
             (id,),
         )
 
+    async def export_runs(self, id: int) -> list[dict]:
+        """Corridas `ok` con todo lo necesario para grabar una repetición (`RunResult`)."""
+        return await self._fetchall(
+            f"""SELECT a.code, r.idx, r.text, r.results, r.cited, r.brands, r.input_tokens, r.output_tokens,
+                       r.searches, r.cost_usd::float8 AS cost_usd, r.stop_reason, r.search_errors
+                FROM run r JOIN arm a ON a.id = r.arm_id
+                WHERE r.experiment_id = %s AND r.status = 'ok'
+                {_RUN_ORDER}""",
+            (id,),
+        )
+
     async def progress(self, id: int) -> dict:
         row = await self._fetchone(
             """SELECT
@@ -285,6 +325,37 @@ class Store:
 
     async def set_public(self, id: int, public: bool) -> None:
         await self._execute("UPDATE experiment SET is_public = %s WHERE id = %s", (public, id))
+
+    async def dump_experiment(self, id: int) -> dict:
+        """Volcado JSON de un experimento terminado con reporte, para llevarlo a otra máquina."""
+        e = await self.get_experiment(id)
+        if e is None:
+            raise ValueError(f"experiment {id} not found")
+        if e["status"] != "done":
+            raise ValueError(f"experiment {id} is not done (status {e['status']!r})")
+        if e["report"] is None:
+            raise ValueError(f"experiment {id} has no report")
+        dump = {k: e[k] for k in DUMP_KEYS}
+        for k in ("created_at", "finished_at"):
+            dump[k] = e[k].isoformat() if e[k] is not None else None
+        return dump
+
+    async def import_experiment(self, dump: dict) -> bool:
+        """Inserta un experimento `done` desde un volcado, con el MISMO public_token. True si se insertó."""
+        validate_dump(dump)
+        row = await self._fetchone(
+            """INSERT INTO experiment (public_token, query, brand, brand_aliases, competitors, sources, notes,
+                                       status, phase, engine_mode, model, tool_version, est_cost_usd, is_public,
+                                       report, created_at, finished_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'done', 'report', %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (public_token) DO NOTHING RETURNING id""",
+            (dump["public_token"], dump["query"], dump["brand"], Jsonb(dump["brand_aliases"]),
+             Jsonb(dump["competitors"]), Jsonb(dump["sources"]), Jsonb(dump["notes"]), dump["engine_mode"],
+             dump["model"], dump["tool_version"], dump["est_cost_usd"], dump["is_public"],
+             Jsonb(_json_safe(dump["report"])), datetime.fromisoformat(dump["created_at"]),
+             datetime.fromisoformat(dump["finished_at"]) if dump["finished_at"] else None),
+        )
+        return row is not None
 
     async def public_experiments(self) -> list[dict]:
         return await self._fetchall(
