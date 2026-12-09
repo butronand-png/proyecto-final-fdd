@@ -93,6 +93,8 @@ def normalize_source(raw: str) -> Source:
     labels = host.split(".")
     if not all(_LABEL.match(label) and len(label) <= 63 for label in labels):
         raise bad("it contains invalid characters")
+    if labels[-1].isdigit():
+        raise bad("IP addresses are not allowed")
     if len(labels) < 2:
         raise bad("a domain needs at least two parts, like example.com")
     if host == "localhost" or host.endswith(".localhost"):
@@ -114,9 +116,10 @@ def parse_sources(text: str, limit: int = 10) -> list[Source]:
         if not chunk.strip():
             continue
         src = normalize_source(chunk)
-        if src.label in seen:
+        key = src.label.lower()
+        if key in seen:
             raise ValueError(f"Duplicate source: {src.label}.")
-        seen.add(src.label)
+        seen.add(key)
         sources.append(src)
     if len(sources) > limit:
         raise ValueError(f"Too many sources: the limit is {limit}, got {len(sources)}.")

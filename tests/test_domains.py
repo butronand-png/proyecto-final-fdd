@@ -56,7 +56,7 @@ def test_unknown_suffix_is_accepted():
 def test_unknown_suffix_gets_www_block_entry():
     assert block_entries(Source("nobody.example")) == ["nobody.example", "www.nobody.example"]
 
-@pytest.mark.parametrize("raw", ["co.uk", "2001:db8::1", "[::1]", "https://[2001:db8::1]/x", "g2..com", "-g2.com", "g2.com:abc"])
+@pytest.mark.parametrize("raw", ["co.uk", "2001:db8::1", "[::1]", "https://[2001:db8::1]/x", "g2..com", "-g2.com", "g2.com:abc", "127.1", "10.0.0.256", "999.999.999.999"])
 def test_normalize_source_rejects_more(raw):
     with pytest.raises(ValueError):
         normalize_source(raw)
@@ -81,3 +81,8 @@ def test_error_messages_name_the_entry():
 def test_is_blocked_with_unknown_suffix_and_garbage():
     assert is_blocked("https://www.nobody.example/x", ["nobody.example"]) is True
     assert is_blocked("not a url", ["g2.com"]) is False
+
+def test_parse_sources_duplicates_ignore_case_but_path_case_is_kept():
+    with pytest.raises(ValueError, match="Duplicate source"):
+        parse_sources("g2.com/Cat\ng2.com/cat")
+    assert normalize_source("g2.com/Cat").path == "Cat"
