@@ -1,0 +1,157 @@
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from app.extract import AliasMap
+from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, _label, build_report, pct
+
+
+def run(code, kind, i, brands, domains=(), target=None, dose=None, search=True, stop="end_turn", blocked=()):
+    return {"key": f"1|{code}|{i}", "status": "ok", "code": code, "kind": kind, "target": target, "dose": dose,
+            "search": search, "blocked": list(blocked), "text": "t", "cited": [],
+            "results": [{"url": f"https://{d}/x", "domain": d} for d in domains],
+            "brands": [{"brand": b, "label": "recommended", "rank": j + 1} for j, b in enumerate(brands)],
+            "searches": 1 if search else 0, "stop_reason": stop, "cost_usd": 0.0165}
+
+
+def scenario():
+    rs = []
+    for i in range(40):   # B0: monday 33/40, hubspot 38/40; g2 en 30 corridas, reddit 20, capterra 10, zapier 5
+        doms = [d for d, m in (("g2.com", 30), ("reddit.com", 20), ("capterra.com", 10), ("zapier.com", 5)) if i < m]
+        rs.append(run("B0", "baseline", i, (["hubspot"] if i < 38 else []) + (["monday"] if i < 33 else []), doms, dose=0))
+    for i in range(20):
+        rs.append(run("SB", "no_search", i, (["hubspot"] if i < 18 else []) + (["monday"] if i < 2 else []), search=False))
+    for src, k in (("g2.com", 4), ("capterra.com", 19), ("reddit.com", 24), ("nobody.example", 25)):
+        for i in range(30):
+            rs.append(run(f"SRC:{src}", "source", i, ["monday"] if i < k else [], target=src, blocked=[src, f"www.{src}"]))
+    for code, kind, k in (("PL:placebo-a.com", "placebo", 25), ("P16", "placebo_dose", 24)):
+        for i in range(30):
+            rs.append(run(code, kind, i, ["monday"] if i < k else []))
+    for dose, (kh, km) in zip((2, 4, 8, 16), ((30, 25), (28, 15), (25, 10), (20, 5))):
+        for i in range(30):
+            rs.append(run(f"D{dose}", "dose", i, (["hubspot"] if i < kh else []) + (["monday"] if i < km else []), dose=dose))
+    return rs
+
+
+EXP = {"query": "best crm for agencies?", "brand": "monday", "competitors": ["HubSpot"],
+       "sources": ["g2.com", "capterra.com", "reddit.com", "nobody.example"], "notes": [],
+       "model": "claude-haiku-5-5", "tool_version": "web_search_20260318",
+       "created_at": datetime(2026, 12, 12, tzinfo=timezone.utc)}
+AL = AliasMap.for_experiment("monday", [], ["HubSpot"])
+
+
+def test_source_effects_labels_and_ranks():
+    r = build_report(EXP, scenario(), aliases=AL)
+    s = {x["source"]: x for x in r["sources"]}
+    assert s["g2.com"]["diff"] == pytest.approx(-0.6917, abs=1e-4)
+    assert (s["g2.com"]["diff_lo"], s["g2.com"]["diff_hi"]) == pytest.approx((-0.8104, -0.4735), abs=1e-4)
+    assert s["g2.com"]["label"] == LABEL_MOVES
+    assert s["capterra.com"]["q"] == pytest.approx(0.1960, abs=1e-3) and s["capterra.com"]["label"] == LABEL_POSSIBLE
+    assert s["reddit.com"]["label"] == s["nobody.example"]["label"] == LABEL_NONE
+    assert [s[k]["freq_rank"] for k in ("g2.com", "reddit.com", "capterra.com", "nobody.example")] == [1, 2, 3, None]
+    assert r["sources"][0]["source"] == "g2.com" and r["mode"] == "client"
+
+
+def test_brands_and_leader():
+    r = build_report(EXP, scenario(), aliases=AL)
+    b = {x["brand"]: x for x in r["brands"]}
+    assert b["hubspot"]["is_leader"] and b["monday"]["is_client"]
+    assert (b["monday"]["b0"]["lo"], b["monday"]["b0"]["hi"]) == pytest.approx((0.6805, 0.9125), abs=1e-4)
+    assert b["monday"]["sb"]["rate"] == pytest.approx(0.1)
+    assert pct(b["monday"]["b0"]["rate"]) == "83%"
+
+
+def test_dose_curve_trend():
+    series = {x["brand"]: x for x in build_report(EXP, scenario(), aliases=AL)["dose"]["series"]}
+    assert series["monday"]["trend_p"] == pytest.approx(2.793e-10, rel=1e-2)
+    assert series["hubspot"]["trend_p"] == pytest.approx(1.293e-5, rel=1e-2)
+    assert [p["dose"] for p in series["monday"]["points"]] == [0, 2, 4, 8, 16]
+
+
+def test_freq_vs_causal_placebos_quality():
+    r = build_report(EXP, scenario(), aliases=AL)
+    assert r["freq_vs_causal"] == {"spearman": pytest.approx(0.5), "top_causal": "g2.com", "top_causal_freq_rank": 1}
+    pl = {p["arm"]: p for p in r["placebos"]}
+    assert pl["PL:placebo-a.com"]["diff"] == pytest.approx(0.0083, abs=1e-4)
+    assert pl["P16"]["diff"] == pytest.approx(-0.025, abs=1e-4)
+    assert r["quality"]["alerts"] == [] and r["quality"]["search_rate"] == 1.0
+
+
+def test_leak_and_truncation_alerts():
+    rs = scenario()
+    leaky = next(x for x in rs if x["code"] == "SRC:g2.com")
+    leaky["results"] = [{"url": "https://www.g2.com/categories/crm", "domain": "g2.com"}]
+    for x in [x for x in rs if x["code"] == "B0"]:   # 40 de 360 corridas = 11 % > 5 %
+        x["stop_reason"] = "max_tokens"
+    alerts = build_report(EXP, rs, aliases=AL)["quality"]["alerts"]
+    assert any("SRC:g2.com" in a for a in alerts) and any("truncated" in a for a in alerts)
+
+
+def test_brand_absent_in_baseline():
+    exp = {**EXP, "brand": "pipedrive"}
+    r = build_report(exp, scenario(), aliases=AliasMap.for_experiment("pipedrive", [], ["HubSpot"]))
+    assert r["brand_absent"] is True
+
+
+# --- pruebas adicionales ---
+
+def test_arm_with_only_errors_has_no_data_and_does_not_shift_q():
+    base = {x["source"]: x for x in build_report(EXP, scenario(), aliases=AL)["sources"]}
+    rs = scenario()
+    for i in range(5):
+        x = run("SRC:ghost.example", "source", i, [], target="ghost.example", blocked=["ghost.example"])
+        x["status"] = "error"
+        x["results"] = None
+        x["brands"] = None
+        rs.append(x)
+    exp = {**EXP, "sources": [*EXP["sources"], "ghost.example"]}
+    r = build_report(exp, rs, aliases=AL)
+    s = {x["source"]: x for x in r["sources"]}
+    ghost = s["ghost.example"]
+    assert ghost["n"] == 0 and ghost["label"] == LABEL_NONE
+    assert ghost["diff"] is None and ghost["diff_lo"] is None and ghost["diff_hi"] is None
+    assert ghost["p"] is None and ghost["q"] is None and ghost["rate"] == 0.0
+    assert r["sources"][-1]["source"] == "ghost.example"
+    for k in base:
+        assert s[k]["q"] == pytest.approx(base[k]["q"])
+    assert r["quality"]["error_rate"] == pytest.approx(5 / (len(scenario()) + 5))
+    json.dumps(r, allow_nan=False)
+
+
+def test_study_mode_without_sources():
+    r = build_report({**EXP, "sources": []}, scenario(), aliases=AL)
+    assert r["mode"] == "study"
+
+
+def test_single_dose_series_when_target_is_leader():
+    rs = scenario()
+    # monday pasa a ser el líder en B0: hubspot deja de recomendarse
+    for x in rs:
+        if x["code"] == "B0":
+            x["brands"] = [b for b in x["brands"] if b["brand"] != "hubspot"]
+    r = build_report(EXP, rs, aliases=AL)
+    assert [s["brand"] for s in r["dose"]["series"]] == ["monday"]
+    assert r["dose"]["series"][0]["role"] == "client"
+    b = {x["brand"]: x for x in r["brands"]}
+    assert b["monday"]["is_client"] and b["monday"]["is_leader"]
+
+
+def test_label_thresholds():
+    assert _label(0.0999, 0.0) == LABEL_MOVES
+    assert _label(0.10, 0.10) == LABEL_POSSIBLE
+    assert _label(0.10, -0.10) == LABEL_POSSIBLE
+    assert _label(0.10, 0.0999) == LABEL_NONE
+    assert _label(0.5, 0.0) == LABEL_NONE
+
+
+def test_pct_rounding():
+    assert pct(0.825) == "83%"
+    assert pct(0.0) == "0%"
+    assert pct(1.0) == "100%"
+
+
+def test_report_is_strict_json():
+    r = build_report(EXP, scenario(), aliases=AL)
+    assert json.loads(json.dumps(r, allow_nan=False)) == r
+    assert r["date"] == "2026-12-12" and r["n_runs"] == len(scenario())
