@@ -1,0 +1,302 @@
+"""Almacenamiento en Postgres con SQL directo (psycopg 3, sin ORM).
+
+Todos los métodos son `async`. Las filas salen como `dict`; los NUMERIC salen como `float`
+(`::float8` en el SQL), nunca como `Decimal`.
+"""
+from __future__ import annotations
+
+import math
+import secrets
+from collections.abc import AsyncIterator, Iterable, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
+
+from app.arms import ArmSpec
+from app.engine import RunResult
+
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+_EXPERIMENT_COLS = """id, public_token, query, brand, brand_aliases, competitors, sources, notes,
+    status, phase, engine_mode, model, tool_version, est_cost_usd::float8 AS est_cost_usd,
+    is_public, report, error, created_at, finished_at"""
+# Sin `report` (pesado): la lista no lo necesita.
+_EXPERIMENT_LIST_COLS = """id, public_token, query, brand, brand_aliases, competitors, sources, notes,
+    status, phase, engine_mode, model, tool_version, est_cost_usd::float8 AS est_cost_usd,
+    is_public, error, created_at, finished_at"""
+
+_RUN_ORDER = "ORDER BY a.id, r.idx"
+
+
+def _json_safe(value: Any) -> Any:
+    """Cambia NaN, +inf y -inf por None (JSONB de Postgres no los acepta), recursivamente."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _jsonb(value: Any) -> Jsonb | None:
+    return None if value is None else Jsonb(value)
+
+
+class Store:
+    def __init__(self, pool: AsyncConnectionPool, dsn: str) -> None:
+        self._pool = pool
+        self.dsn = dsn
+
+    # --- Conexión y esquema ---
+
+    @classmethod
+    async def open(cls, dsn: str) -> Store:
+        pool = AsyncConnectionPool(dsn, open=False, min_size=1, max_size=10, kwargs={"row_factory": dict_row})
+        await pool.open()
+        return cls(pool, dsn)
+
+    async def close(self) -> None:
+        await self._pool.close()
+
+    async def apply_schema(self) -> None:
+        sql = SCHEMA_PATH.read_text(encoding="utf-8")
+        async with self._pool.connection() as conn:
+            await conn.execute(sql)  # type: ignore[arg-type]
+
+    async def _fetchall(self, sql: str, params: Sequence[Any] | None = None) -> list[dict]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)  # type: ignore[arg-type]
+            return await cur.fetchall()
+
+    async def _fetchone(self, sql: str, params: Sequence[Any] | None = None) -> dict | None:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)  # type: ignore[arg-type]
+            return await cur.fetchone()
+
+    async def _execute(self, sql: str, params: Sequence[Any] | None = None) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(sql, params)  # type: ignore[arg-type]
+
+    # --- Experimentos ---
+
+    async def create_experiment(
+        self, *, query: str, brand: str | None, brand_aliases: list[str] | None,
+        competitors: list[str] | None, sources: list[str] | None, engine_mode: str, model: str,
+        tool_version: str, est_cost_usd: float | None,
+    ) -> tuple[int, str]:
+        token = secrets.token_urlsafe(16)
+        row = await self._fetchone(
+            """INSERT INTO experiment (public_token, query, brand, brand_aliases, competitors, sources,
+                                       engine_mode, model, tool_version, est_cost_usd)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (token, query, brand, Jsonb(brand_aliases or []), Jsonb(competitors or []),
+             Jsonb(sources or []), engine_mode, model, tool_version, est_cost_usd),
+        )
+        assert row is not None
+        return row["id"], token
+
+    async def get_experiment(self, id: int) -> dict | None:
+        return await self._fetchone(f"SELECT {_EXPERIMENT_COLS} FROM experiment WHERE id = %s", (id,))
+
+    async def get_experiment_by_token(self, token: str) -> dict | None:
+        return await self._fetchone(f"SELECT {_EXPERIMENT_COLS} FROM experiment WHERE public_token = %s", (token,))
+
+    async def list_experiments(self, limit: int = 50) -> list[dict]:
+        return await self._fetchall(
+            f"SELECT {_EXPERIMENT_LIST_COLS} FROM experiment ORDER BY id DESC LIMIT %s", (limit,))
+
+    async def resumable_experiment_ids(self) -> list[int]:
+        rows = await self._fetchall("SELECT id FROM experiment WHERE status IN ('queued', 'running') ORDER BY id")
+        return [r["id"] for r in rows]
+
+    async def set_status(self, id: int, status: str, *, phase: str | None = None, error: str | None = None) -> None:
+        """Con `phase` o `error` en None conserva el valor actual. `done` y `error` fijan finished_at."""
+        await self._execute(
+            """UPDATE experiment
+               SET status = %(status)s::text,
+                   phase = COALESCE(%(phase)s::text, phase),
+                   error = COALESCE(%(error)s::text, error),
+                   finished_at = CASE WHEN %(status)s::text IN ('done', 'error') THEN now() ELSE finished_at END
+               WHERE id = %(id)s""",
+            {"id": id, "status": status, "phase": phase, "error": error},
+        )
+
+    async def set_brand(self, id: int, brand: str | None) -> None:
+        await self._execute("UPDATE experiment SET brand = %s WHERE id = %s", (brand, id))
+
+    async def add_notes(self, id: int, notes: Iterable[str]) -> None:
+        """Agrega solo las notas que aún no están, en orden (idempotente al reanudar)."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute("SELECT notes FROM experiment WHERE id = %s FOR UPDATE", (id,))
+                row = await cur.fetchone()
+                if row is None:
+                    return
+                current: list[str] = list(row["notes"])
+                for note in notes:
+                    if note not in current:
+                        current.append(note)
+                await conn.execute("UPDATE experiment SET notes = %s WHERE id = %s", (Jsonb(current), id))
+
+    # --- Brazos y corridas ---
+
+    async def ensure_arms(self, id: int, specs: Sequence[ArmSpec]) -> None:
+        """Inserta brazos y sus corridas pendientes; repetirlo no cambia nada."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                for spec in specs:
+                    await conn.execute(
+                        """INSERT INTO arm (experiment_id, code, kind, blocked, target, dose, search, n_planned)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                           ON CONFLICT (experiment_id, code) DO NOTHING""",
+                        (id, spec.code, spec.kind, Jsonb(list(spec.blocked)), spec.target, spec.dose,
+                         spec.search, spec.n),
+                    )
+                    cur = await conn.execute(
+                        "SELECT id FROM arm WHERE experiment_id = %s AND code = %s", (id, spec.code))
+                    arm = await cur.fetchone()
+                    assert arm is not None
+                    async with conn.cursor() as c:
+                        await c.executemany(
+                            """INSERT INTO run (key, experiment_id, arm_id, idx) VALUES (%s, %s, %s, %s)
+                               ON CONFLICT (key) DO NOTHING""",
+                            [(f"{id}|{spec.code}|{i}", id, arm["id"], i) for i in range(spec.n)],
+                        )
+
+    async def pending_runs(self, id: int, kinds: Iterable[str], max_attempts: int = 2) -> list[dict]:
+        return await self._fetchall(
+            f"""SELECT r.key, r.idx, a.code, a.kind, a.blocked, a.search
+                FROM run r JOIN arm a ON a.id = r.arm_id
+                WHERE r.experiment_id = %s AND a.kind = ANY(%s)
+                  AND (r.status = 'pending' OR (r.status = 'error' AND r.attempts < %s))
+                {_RUN_ORDER}""",
+            (id, list(kinds), max_attempts),
+        )
+
+    async def finish_run(self, key: str, result: RunResult, brands: list[dict] | None, extract_cost: float) -> None:
+        """Marca la corrida ok. SUMA result.cost_usd + extract_cost al costo ya acumulado."""
+        await self._execute(
+            """UPDATE run SET status = 'ok', error = NULL, finished_at = now(),
+                   text = %s, results = %s, cited = %s, brands = %s, search_errors = %s, stop_reason = %s,
+                   input_tokens = %s, output_tokens = %s, searches = %s,
+                   cost_usd = cost_usd + %s
+               WHERE key = %s""",
+            (result.text, Jsonb(result.results), Jsonb(result.cited), _jsonb(brands),
+             Jsonb(result.search_errors), result.stop_reason, result.usage.input_tokens,
+             result.usage.output_tokens, result.usage.searches, result.cost_usd + extract_cost, key),
+        )
+
+    async def fail_run(self, key: str, error: str, cost_usd: float = 0.0) -> None:
+        """Marca la corrida en error, cuenta el intento y SUMA el costo parcial ya pagado."""
+        await self._execute(
+            """UPDATE run SET status = 'error', error = %s, attempts = attempts + 1,
+                   cost_usd = cost_usd + %s, finished_at = now()
+               WHERE key = %s""",
+            (error, cost_usd, key),
+        )
+
+    async def runs(self, id: int) -> list[dict]:
+        return await self._fetchall(
+            f"""SELECT r.key, r.idx, r.status, a.code, a.kind, a.target, a.dose, a.blocked, a.search,
+                       r.text, r.results, r.cited, r.brands, r.searches, r.stop_reason,
+                       r.cost_usd::float8 AS cost_usd, r.error
+                FROM run r JOIN arm a ON a.id = r.arm_id
+                WHERE r.experiment_id = %s
+                {_RUN_ORDER}""",
+            (id,),
+        )
+
+    async def progress(self, id: int) -> dict:
+        row = await self._fetchone(
+            """SELECT
+                 (SELECT COALESCE(SUM(n_planned), 0) FROM arm WHERE experiment_id = %(id)s)::int AS planned,
+                 COUNT(*) FILTER (WHERE status = 'ok')::int AS ok,
+                 COUNT(*) FILTER (WHERE status = 'error')::int AS error,
+                 COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd
+               FROM run WHERE experiment_id = %(id)s""",
+            {"id": id},
+        )
+        assert row is not None
+        return row
+
+    # --- Gasto ---
+
+    async def spent_since(self, dt: datetime) -> float:
+        row = await self._fetchone(
+            "SELECT COALESCE(SUM(cost_usd), 0)::float8 AS spent FROM run WHERE finished_at >= %s", (dt,))
+        assert row is not None
+        return row["spent"]
+
+    async def spent_experiment(self, id: int) -> float:
+        row = await self._fetchone(
+            "SELECT COALESCE(SUM(cost_usd), 0)::float8 AS spent FROM run WHERE experiment_id = %s", (id,))
+        assert row is not None
+        return row["spent"]
+
+    # --- Pila de dominios ---
+
+    async def add_to_pool(self, domains: Iterable[str]) -> None:
+        unique = sorted({d for d in domains if d})
+        if not unique:
+            return
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    """INSERT INTO domain_pool (domain) VALUES (%s)
+                       ON CONFLICT (domain) DO UPDATE
+                       SET times_seen = domain_pool.times_seen + 1, last_seen = now()""",
+                    [(d,) for d in unique],
+                )
+
+    async def pool(self) -> list[str]:
+        rows = await self._fetchall("SELECT domain FROM domain_pool ORDER BY domain")
+        return [r["domain"] for r in rows]
+
+    # --- Reportes ---
+
+    async def save_report(self, id: int, report: dict) -> None:
+        await self._execute("UPDATE experiment SET report = %s WHERE id = %s", (Jsonb(_json_safe(report)), id))
+
+    async def set_public(self, id: int, public: bool) -> None:
+        await self._execute("UPDATE experiment SET is_public = %s WHERE id = %s", (public, id))
+
+    async def public_experiments(self) -> list[dict]:
+        return await self._fetchall(
+            """SELECT id, public_token, query, brand, finished_at FROM experiment
+               WHERE status = 'done' AND is_public ORDER BY finished_at DESC""")
+
+    # --- Lista de espera ---
+
+    async def add_waitlist(self, *, email: str, company: str | None, consent_text: str, ip_hash: str | None) -> bool:
+        row = await self._fetchone(
+            """INSERT INTO waitlist (email, company, consent_text, ip_hash) VALUES (%s, %s, %s, %s)
+               ON CONFLICT (email) DO NOTHING RETURNING id""",
+            (email.strip().lower(), company, consent_text, ip_hash),
+        )
+        return row is not None
+
+    # --- Candado ---
+
+    @asynccontextmanager
+    async def try_lock(self, id: int) -> AsyncIterator[bool]:
+        """Candado consultivo de Postgres por experimento, en una conexión propia (no del pool)."""
+        conn = await psycopg.AsyncConnection.connect(self.dsn, autocommit=True)
+        got = False
+        try:
+            cur = await conn.execute("SELECT pg_try_advisory_lock(%s)", (id,))
+            row = await cur.fetchone()
+            got = bool(row[0]) if row else False
+            yield got
+        finally:
+            try:
+                if got:
+                    await conn.execute("SELECT pg_advisory_unlock(%s)", (id,))
+            finally:
+                await conn.close()

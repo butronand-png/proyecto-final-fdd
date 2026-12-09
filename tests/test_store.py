@@ -1,0 +1,128 @@
+import pytest
+from datetime import datetime, timedelta, timezone
+from app.arms import baseline_arms
+from app.engine import RunResult
+from app.pricing import Usage
+pytestmark = pytest.mark.db
+
+def _result(cost=0.0152):
+    return RunResult(text="t", results=[{"url": "https://g2.com/x", "domain": "g2.com"}], cited=[],
+                     usage=Usage(1000, 100, 1), cost_usd=cost, stop_reason="end_turn")
+
+async def test_experiment_roundtrip(store):
+    eid, tok = await store.create_experiment(query="best crm?", brand="monday", brand_aliases=["monday.com"],
+        competitors=["HubSpot"], sources=["g2.com"], engine_mode="replay", model="m", tool_version="t", est_cost_usd=9.417)
+    e = await store.get_experiment(eid)
+    assert e["status"] == "queued" and e["sources"] == ["g2.com"] and len(tok) >= 20
+    assert (await store.get_experiment_by_token(tok))["id"] == eid
+    assert eid in await store.resumable_experiment_ids()
+
+async def test_ensure_arms_is_idempotent(store, exp):
+    specs = baseline_arms(3, 2)
+    await store.ensure_arms(exp, specs)
+    await store.ensure_arms(exp, specs)
+    assert (await store.progress(exp))["planned"] == 5
+    assert {r["key"] for r in await store.pending_runs(exp, {"baseline"})} == {f"{exp}|B0|{i}" for i in range(3)}
+
+async def test_finish_fail_and_spend(store, exp):
+    await store.ensure_arms(exp, baseline_arms(3, 2))
+    await store.finish_run(f"{exp}|B0|0", _result(), [{"brand": "hubspot", "label": "recommended", "rank": 1}], 0.0002)
+    await store.fail_run(f"{exp}|B0|1", "boom")
+    await store.fail_run(f"{exp}|B0|1", "boom")
+    pending = {r["key"] for r in await store.pending_runs(exp, {"baseline"})}
+    assert pending == {f"{exp}|B0|2"}
+    assert await store.spent_experiment(exp) == pytest.approx(0.0154)
+    assert await store.spent_since(datetime.now(timezone.utc) - timedelta(hours=1)) == pytest.approx(0.0154)
+    p = await store.progress(exp)
+    assert (p["ok"], p["error"]) == (1, 1)
+
+async def test_pool_waitlist_and_lock(store, exp):
+    await store.add_to_pool(["b.com", "a.com", "a.com"])
+    assert await store.pool() == ["a.com", "b.com"]
+    assert await store.add_waitlist(email="x@y.com", company=None, consent_text="ok", ip_hash=None) is True
+    assert await store.add_waitlist(email="x@y.com", company=None, consent_text="ok", ip_hash=None) is False
+    async with store.try_lock(exp) as got:
+        assert got is True
+        async with store.try_lock(exp) as again:
+            assert again is False
+
+# --- Pruebas adicionales ---
+
+async def test_failed_attempt_cost_accumulates_with_finish(store, exp):
+    await store.ensure_arms(exp, baseline_arms(2, 1))
+    key = f"{exp}|B0|0"
+    await store.fail_run(key, "timeout", 0.01)
+    assert await store.spent_experiment(exp) == pytest.approx(0.01)
+    await store.finish_run(key, _result(0.0152), [], 0.0002)
+    assert await store.spent_experiment(exp) == pytest.approx(0.0254)
+    rows = {r["key"]: r for r in await store.runs(exp)}
+    assert rows[key]["status"] == "ok" and rows[key]["error"] is None
+    assert rows[key]["cost_usd"] == pytest.approx(0.0254)
+
+async def test_add_notes_is_idempotent_and_ordered(store, exp):
+    await store.add_notes(exp, ["a", "b"])
+    await store.add_notes(exp, ["b", "c", "a"])
+    assert (await store.get_experiment(exp))["notes"] == ["a", "b", "c"]
+
+async def test_save_report_replaces_nan_with_null(store, exp):
+    report = {"rho": float("nan"), "nested": {"x": [1.5, float("inf"), {"y": float("-inf")}]}, "ok": 2}
+    await store.save_report(exp, report)
+    got = (await store.get_experiment(exp))["report"]
+    assert got == {"rho": None, "nested": {"x": [1.5, None, {"y": None}]}, "ok": 2}
+
+async def test_none_lists_become_empty(store):
+    eid, _ = await store.create_experiment(query="q", brand=None, brand_aliases=None, competitors=None,
+        sources=None, engine_mode="replay", model="m", tool_version="t", est_cost_usd=0)
+    e = await store.get_experiment(eid)
+    assert e["brand_aliases"] == [] and e["competitors"] == [] and e["sources"] == [] and e["notes"] == []
+    assert e["brand"] is None
+
+async def test_lock_can_be_retaken_after_release(store, exp):
+    async with store.try_lock(exp) as first:
+        assert first is True
+    async with store.try_lock(exp) as second:
+        assert second is True
+
+async def test_set_status_finished_and_public_listing(store, exp):
+    e = await store.get_experiment(exp)
+    assert e["finished_at"] is None
+    await store.set_status(exp, "running", phase="B0")
+    e = await store.get_experiment(exp)
+    assert (e["status"], e["phase"], e["finished_at"]) == ("running", "B0", None)
+    await store.set_status(exp, "error", error="x")
+    e = await store.get_experiment(exp)
+    assert e["finished_at"] is not None and e["phase"] == "B0" and e["error"] == "x"
+    await store.set_public(exp, True)
+    assert await store.public_experiments() == []          # público pero no done
+    await store.set_status(exp, "done")
+    rows = await store.public_experiments()
+    assert [r["id"] for r in rows] == [exp]
+    assert set(rows[0]) == {"id", "public_token", "query", "brand", "finished_at"}
+    await store.set_public(exp, False)
+    assert await store.public_experiments() == []          # done pero no público
+
+async def test_runs_shape_and_floats(store, exp):
+    await store.ensure_arms(exp, baseline_arms(1, 1))
+    await store.finish_run(f"{exp}|B0|0", _result(), [{"brand": "x"}], 0.0)
+    rows = await store.runs(exp)
+    assert [r["key"] for r in rows] == [f"{exp}|B0|0", f"{exp}|SB|0"]
+    assert set(rows[0]) == {"key", "idx", "status", "code", "kind", "target", "dose", "blocked", "search",
+                            "text", "results", "cited", "brands", "searches", "stop_reason", "cost_usd", "error"}
+    assert isinstance(rows[0]["cost_usd"], float) and rows[0]["searches"] == 1
+    assert rows[0]["blocked"] == [] and rows[0]["brands"] == [{"brand": "x"}]
+    pr = await store.pending_runs(exp, {"no_search"})
+    assert set(pr[0]) == {"key", "idx", "code", "kind", "blocked", "search"} and pr[0]["search"] is False
+
+async def test_numeric_values_are_floats(store, exp):
+    e = await store.get_experiment(exp)
+    assert isinstance(e["est_cost_usd"], float)
+    assert isinstance((await store.progress(exp))["cost_usd"], float)
+    assert (await store.list_experiments())[0]["id"] == exp
+
+async def test_set_brand_and_list_order(store, exp):
+    eid2, _ = await store.create_experiment(query="q2", brand=None, brand_aliases=[], competitors=[],
+        sources=[], engine_mode="replay", model="m", tool_version="t", est_cost_usd=0)
+    await store.set_brand(eid2, "acme")
+    assert (await store.get_experiment(eid2))["brand"] == "acme"
+    assert [e["id"] for e in await store.list_experiments(limit=1)] == [eid2]
+    assert [e["id"] for e in await store.list_experiments()] == [eid2, exp]

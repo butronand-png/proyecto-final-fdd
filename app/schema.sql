@@ -1,0 +1,76 @@
+-- Esquema de Postgres 16. Todo con IF NOT EXISTS: se puede aplicar en cada arranque.
+
+CREATE TABLE IF NOT EXISTS experiment (
+    id            BIGSERIAL PRIMARY KEY,
+    public_token  TEXT UNIQUE NOT NULL,
+    query         TEXT NOT NULL,
+    brand         TEXT,                                  -- NULL = modo estudio
+    brand_aliases JSONB NOT NULL DEFAULT '[]'::jsonb,
+    competitors   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sources       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    notes         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status        TEXT NOT NULL DEFAULT 'queued'
+                  CHECK (status IN ('queued', 'running', 'done', 'error', 'paused_budget')),
+    phase         TEXT,
+    engine_mode   TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    tool_version  TEXT NOT NULL,
+    est_cost_usd  NUMERIC(10, 4),
+    is_public     BOOLEAN NOT NULL DEFAULT FALSE,
+    report        JSONB,
+    error         TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at   TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS arm (
+    id            BIGSERIAL PRIMARY KEY,
+    experiment_id BIGINT NOT NULL REFERENCES experiment (id) ON DELETE CASCADE,
+    code          TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    blocked       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    target        TEXT,
+    dose          INT,
+    search        BOOLEAN NOT NULL,
+    n_planned     INT NOT NULL,
+    UNIQUE (experiment_id, code)
+);
+
+-- key = "{experiment_id}|{code}|{idx}". cost_usd incluye la extracción y los intentos fallidos.
+CREATE TABLE IF NOT EXISTS run (
+    key           TEXT PRIMARY KEY,
+    experiment_id BIGINT NOT NULL REFERENCES experiment (id) ON DELETE CASCADE,
+    arm_id        BIGINT NOT NULL REFERENCES arm (id) ON DELETE CASCADE,
+    idx           INT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'ok', 'error')),
+    attempts      INT NOT NULL DEFAULT 0,
+    text          TEXT,
+    results       JSONB,
+    cited         JSONB,
+    brands        JSONB,
+    input_tokens  INT,
+    output_tokens INT,
+    searches      INT,
+    cost_usd      NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    stop_reason   TEXT,
+    search_errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error         TEXT,
+    finished_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS run_experiment_status_idx ON run (experiment_id, status);
+CREATE INDEX IF NOT EXISTS run_finished_at_idx ON run (finished_at);
+
+CREATE TABLE IF NOT EXISTS domain_pool (
+    domain     TEXT PRIMARY KEY,
+    times_seen INT NOT NULL DEFAULT 1,
+    last_seen  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS waitlist (
+    id           BIGSERIAL PRIMARY KEY,
+    email        TEXT UNIQUE NOT NULL,
+    company      TEXT,
+    consent_text TEXT NOT NULL,
+    consent_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ip_hash      TEXT
+);
