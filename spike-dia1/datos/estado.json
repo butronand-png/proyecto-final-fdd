@@ -1,0 +1,209 @@
+{
+  "tool_version": "web_search_20260318",
+  "cuenta": [
+    {
+      "version": "web_search_20260318",
+      "ok": true,
+      "input_tokens": 14623,
+      "output_tokens": 1176,
+      "searches": 1,
+      "long": 0,
+      "results": 10,
+      "cost": 0.0121,
+      "stop_reason": "max_tokens",
+      "headers": {
+        "anthropic-ratelimit-input-tokens-limit": "10000000",
+        "anthropic-ratelimit-input-tokens-remaining": "9988000",
+        "anthropic-ratelimit-input-tokens-reset": "2026-12-04T02:05:00Z",
+        "anthropic-ratelimit-output-tokens-limit": "2000000",
+        "anthropic-ratelimit-output-tokens-remaining": "1999000",
+        "anthropic-ratelimit-output-tokens-reset": "2026-12-04T02:05:04Z",
+        "anthropic-ratelimit-requests-limit": "13000",
+        "anthropic-ratelimit-requests-remaining": "12999",
+        "anthropic-ratelimit-requests-reset": "2026-12-04T02:04:58Z",
+        "anthropic-ratelimit-tokens-limit": "12000000",
+        "anthropic-ratelimit-tokens-remaining": "11987000",
+        "anthropic-ratelimit-tokens-reset": "2026-12-04T02:05:00Z"
+      }
+    },
+    {
+      "version": "web_search_20260209",
+      "ok": true,
+      "input_tokens": 14615,
+      "output_tokens": 1168,
+      "searches": 1,
+      "long": 0,
+      "results": 10,
+      "cost": 0.012,
+      "stop_reason": "max_tokens",
+      "headers": {
+        "anthropic-ratelimit-input-tokens-limit": "10000000",
+        "anthropic-ratelimit-input-tokens-remaining": "9988000",
+        "anthropic-ratelimit-input-tokens-reset": "2026-12-04T02:05:06Z",
+        "anthropic-ratelimit-output-tokens-limit": "2000000",
+        "anthropic-ratelimit-output-tokens-remaining": "1999000",
+        "anthropic-ratelimit-output-tokens-reset": "2026-12-04T02:05:10Z",
+        "anthropic-ratelimit-requests-limit": "13000",
+        "anthropic-ratelimit-requests-remaining": "12999",
+        "anthropic-ratelimit-requests-reset": "2026-12-04T02:05:04Z",
+        "anthropic-ratelimit-tokens-limit": "12000000",
+        "anthropic-ratelimit-tokens-remaining": "11987000",
+        "anthropic-ratelimit-tokens-reset": "2026-12-04T02:05:06Z"
+      }
+    },
+    {
+      "version": "web_search_20250305",
+      "ok": true,
+      "input_tokens": 14615,
+      "output_tokens": 1168,
+      "searches": 1,
+      "long": 0,
+      "results": 10,
+      "cost": 0.012,
+      "stop_reason": "max_tokens",
+      "headers": {
+        "anthropic-ratelimit-input-tokens-limit": "10000000",
+        "anthropic-ratelimit-input-tokens-remaining": "9988000",
+        "anthropic-ratelimit-input-tokens-reset": "2026-12-04T02:05:12Z",
+        "anthropic-ratelimit-output-tokens-limit": "2000000",
+        "anthropic-ratelimit-output-tokens-remaining": "1999000",
+        "anthropic-ratelimit-output-tokens-reset": "2026-12-04T02:05:17Z",
+        "anthropic-ratelimit-requests-limit": "13000",
+        "anthropic-ratelimit-requests-remaining": "12999",
+        "anthropic-ratelimit-requests-reset": "2026-12-04T02:05:10Z",
+        "anthropic-ratelimit-tokens-limit": "12000000",
+        "anthropic-ratelimit-tokens-remaining": "11987000",
+        "anthropic-ratelimit-tokens-reset": "2026-12-04T02:05:12Z"
+      }
+    },
+    {
+      "version": "sin búsqueda",
+      "ok": true,
+      "input_tokens": 24,
+      "output_tokens": 836,
+      "searches": 0,
+      "long": 0,
+      "cost": 0.0004
+    }
+  ],
+  "filtro": {
+    "q1": {
+      "top": "fluidcrm.io",
+      "placebo": "cyberinsider.com"
+    },
+    "q3": {
+      "top": "cyberinsider.com",
+      "placebo": "fluidcrm.io"
+    }
+  },
+  "efecto": {
+    "q1": {
+      "top10": [
+        "crmcompared.com",
+        "toolradar.com",
+        "productive.io",
+        "nethunt.com",
+        "salesflare.com",
+        "workspace369.com",
+        "amworldgroup.com",
+        "fluidcrm.io",
+        "bestcrmforconsultants.com",
+        "insightly.com"
+      ]
+    },
+    "q2": {
+      "top10": [
+        "ones.com",
+        "onesuite.io",
+        "saasworthy.com",
+        "waveup.com",
+        "thedigitalprojectmanager.com",
+        "businessconnect.lt",
+        "listicler.com",
+        "project-management.com",
+        "techdiy.info",
+        "easyprotools.com"
+      ]
+    },
+    "q3": {
+      "top10": [
+        "passwordmanager.com",
+        "cyberinsider.com",
+        "security.org",
+        "techcityng.com",
+        "smartsecurehaven.com",
+        "saascompared.io",
+        "elenareviewsit.com",
+        "pwdfortress.com",
+        "safetydetectives.com",
+        "onlinetoolguides.com"
+      ]
+    },
+    "q4": {
+      "top10": [
+        "omnisend.com",
+        "emailtooltester.com",
+        "emailvendorselection.com",
+        "ecommerce-gold.com",
+        "oxify.app",
+        "bloomreach.com",
+        "saascrmreview.com",
+        "mailtoolfinder.com",
+        "mailercloud.com",
+        "alphatechsolution.agency"
+      ]
+    },
+    "q5": {
+      "top10": [
+        "freelancepick.com",
+        "freelancedesk.online",
+        "costbench.com",
+        "jupid.com",
+        "bench.co",
+        "lessaccounting.com",
+        "cashflowy.ai",
+        "business.com",
+        "fintechessential.com",
+        "business.org"
+      ]
+    },
+    "q6": {
+      "top10": [
+        "getstudyedge.com",
+        "notesmakr.com",
+        "duetoday.ai",
+        "atlasworkspace.ai",
+        "knowlio.app",
+        "tutoremy.ai",
+        "translate.goog",
+        "ariv.one",
+        "ask-maeve.com",
+        "tenorshare.com"
+      ]
+    }
+  },
+  "loo": {
+    "q1": {
+      "brand": "monday",
+      "diff_D10": 0.775,
+      "top5": [
+        "nethunt.com",
+        "amworldgroup.com",
+        "fluidcrm.io",
+        "productive.io",
+        "salesflare.com"
+      ]
+    },
+    "q3": {
+      "brand": "roboform",
+      "diff_D10": 0.75,
+      "top5": [
+        "cyberinsider.com",
+        "passwordmanager.com",
+        "techcityng.com",
+        "security.org",
+        "saascompared.io"
+      ]
+    }
+  }
+}

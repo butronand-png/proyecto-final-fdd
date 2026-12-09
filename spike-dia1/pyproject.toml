@@ -1,0 +1,8 @@
+[project]
+name = "spike-dia1"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.16.0",
+    "tldextract>=5.4.0",
+]
