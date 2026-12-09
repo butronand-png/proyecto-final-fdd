@@ -177,6 +177,10 @@ def _quality(arms: dict[str, list[dict]], runs: list[dict]) -> dict:
     truncated = sum(1 for r in ok if r.get("stop_reason") == "max_tokens") / len(ok) if ok else 0.0
     alerts = [f"Leak in {code}: {pct(rate)} of runs retrieved a blocked domain"
               for code, rate in leaks.items() if rate > LEAK_ALERT]
+    for code, rs in arms.items():  # un brazo con menos de la mitad de corridas ok pesa poco en el reporte
+        k = len(_ok(rs))
+        if 2 * k < len(rs):
+            alerts.append(f"Only {k} of {len(rs)} runs succeeded in {code}")
     if truncated > TRUNCATED_ALERT:
         alerts.append(f"{pct(truncated)} of answers were truncated (max_tokens)")
     return {

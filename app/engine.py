@@ -66,6 +66,8 @@ class RunResult:
 
 
 class ClaudeEngine:
+    charges = True  # cada corrida es una llamada pagada
+
     def __init__(self, client, *, model: str, tool_version: str, max_uses: int, max_tokens: int):
         self.client = client
         self.model = model
@@ -155,6 +157,8 @@ class ReplayMiss(LookupError):
 
 
 class ReplayEngine:
+    charges = False  # repetir una grabación no cuesta: el costo grabado no se cobra
+
     def __init__(self, records: list[dict]):
         grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for rec in records:

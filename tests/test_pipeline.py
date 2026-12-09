@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 
 import pytest
 from app.config import Settings
@@ -119,6 +120,7 @@ async def test_reservation_keeps_concurrent_runs_under_the_cap(store):
     eng = YieldingEngine(_brands)
     status = await run_experiment(eid, settings=S(max_concurrency=12, max_experiment_usd=0.05), **_kw(store, eng))
     assert status == "paused_budget"
+    assert (await store.get_experiment(eid))["status"] == "paused_budget"
     assert await store.spent_experiment(eid) <= 0.05
     assert 0 < len(eng.calls) < 12
 
@@ -149,7 +151,8 @@ async def test_engine_partial_cost_is_recorded(store):
     eng = FailingEngine(_brands, PartialCostError("cut"))
     status = await run_experiment(eid, settings=S(), **_kw(store, eng))
     assert status == "error"
-    assert await store.spent_experiment(eid) == pytest.approx(10 * 0.01 + 4 * 0.003)
+    # Cada corrida de SB se intenta dos veces en la llamada (pasada y reintento), con 0.003 parcial cada vez.
+    assert await store.spent_experiment(eid) == pytest.approx(10 * 0.01 + 4 * 2 * 0.003)
     sb = [r for r in await store.runs(eid) if r["code"] == "SB"]
     assert all(r["status"] == "error" and r["error"] == "PartialCostError: cut" for r in sb)
 
@@ -177,7 +180,8 @@ async def test_extraction_failure_keeps_engine_cost(store):
     assert status == "error"
     runs = await store.runs(eid)
     assert all(r["status"] == "error" and r["error"] == "RuntimeError: bad json" for r in runs)
-    assert await store.spent_experiment(eid) == pytest.approx(2 * 0.01 + 0.0005)
+    # Dos intentos por corrida (pasada y reintento): el motor cobró cada vez.
+    assert await store.spent_experiment(eid) == pytest.approx(2 * (2 * 0.01 + 0.0005))
 
 async def test_study_mode_without_brands_ends_in_error(store):
     eid = await _new(store, brand=None, sources=())
@@ -187,3 +191,103 @@ async def test_study_mode_without_brands_ends_in_error(store):
     assert e["status"] == "error" and e["error"] == "no brands recommended in baseline"
     assert e["report"] is None and e["brand"] is None
     assert all(r["kind"] in ("baseline", "no_search") for r in await store.runs(eid))
+
+
+# --- Ronda de correcciones: costo tras fallas al guardar, repetición gratis, un reintento por fase ---
+
+class NulEngine(ScriptedEngine):
+    async def run(self, req):
+        r = await super().run(req)
+        r.text = "a\x00b"
+        r.results = [{**x, "title": "ti\x00tle"} for x in r.results]
+        return r
+
+async def test_nul_characters_do_not_break_a_paid_run(store):
+    eid = await _new(store)
+    assert await run_experiment(eid, settings=S(n_b0=2, n_sb=1, n_arm=2), **_kw(store, NulEngine(_brands))) == "done"
+    runs = await store.runs(eid)
+    assert all(r["status"] == "ok" and r["text"] == "ab" for r in runs)
+    b0 = [r for r in runs if r["code"] == "B0"]
+    assert {x["title"] for r in b0 for x in r["results"]} == {"title"}
+
+async def test_store_failure_after_paid_engine_records_cost_and_retries(store, monkeypatch):
+    eid = await _new(store)
+    real, boom = store.finish_run, []
+    async def flaky(key, *a, **k):
+        if key.endswith("|B0|0") and not boom:
+            boom.append(key)
+            raise RuntimeError("disk full")
+        return await real(key, *a, **k)
+    monkeypatch.setattr(store, "finish_run", flaky)
+    eng = ScriptedEngine(_brands)
+    assert await run_experiment(eid, settings=S(n_b0=4, n_sb=1, n_arm=2), **_kw(store, eng)) == "done"
+    row = await store._fetchone("SELECT status, attempts, cost_usd::float8 AS c FROM run WHERE key = %s", (boom[0],))
+    # El primer intento falló al guardar (se cobró 0.01 y cuenta como intento); el reintento terminó ok.
+    assert row["status"] == "ok" and row["attempts"] == 1 and row["c"] == pytest.approx(0.02)
+    assert eng.calls.count(("B0", 0)) == 2
+
+async def test_unrecordable_failure_stops_new_runs_and_propagates(store, monkeypatch):
+    eid = await _new(store)
+    async def broken(*a, **k): raise RuntimeError("db down")
+    monkeypatch.setattr(store, "finish_run", broken)
+    monkeypatch.setattr(store, "fail_run", broken)
+    eng = ScriptedEngine(_brands)
+    with pytest.raises(RuntimeError, match="db down"):
+        await run_experiment(eid, settings=S(max_concurrency=1), **_kw(store, eng))
+    assert len(eng.calls) == 1
+
+class FreeReplayEngine(ScriptedEngine):
+    charges = False
+    async def run(self, req):
+        r = await super().run(req)
+        return dataclasses.replace(r, cost_usd=0.02)
+
+async def test_replay_engine_is_free_and_never_hits_the_cap(store):
+    eid = await _new(store)
+    eng = FreeReplayEngine(_brands)
+    status = await run_experiment(eid, settings=S(max_concurrency=12, max_experiment_usd=0.05, max_daily_usd=0.05),
+                                  **_kw(store, eng))
+    assert status == "done"
+    assert await store.spent_experiment(eid) == 0.0
+    assert len(eng.calls) == (await store.progress(eid))["planned"]
+
+async def test_replay_engine_extraction_cost_is_not_charged_either(store):
+    eid = await _new(store)
+    class NoBrandsFree(NoBrandsEngine): charges = False
+    assert await run_experiment(eid, settings=S(n_b0=2, n_sb=1, n_arm=2), **_kw(store, NoBrandsFree(_brands), FakeExtractor())) == "done"
+    assert await store.spent_experiment(eid) == 0.0
+
+class FlakyOnce(ScriptedEngine):
+    """Falla la primera vez que se pide (B0, 3)."""
+    async def run(self, req):
+        if (req.arm_code, req.idx) == ("B0", 3) and ("B0", 3) not in self.calls:
+            self.calls.append(("B0", 3))
+            raise RuntimeError("transient")
+        return await super().run(req)
+
+async def test_failed_run_gets_one_retry_in_the_same_call(store):
+    eid = await _new(store)
+    eng = FlakyOnce(_brands)
+    assert await run_experiment(eid, settings=S(), **_kw(store, eng)) == "done"
+    assert eng.calls.count(("B0", 3)) == 2
+    assert all(r["status"] == "ok" for r in await store.runs(eid))
+
+async def test_fully_failed_arm_is_retried_once_and_flagged_in_report(store):
+    eid = await _new(store, sources=("g2.com", "reddit.com", "capterra.com"))
+    eng = ScriptedEngine(_brands, fail_codes={"SRC:g2.com"})
+    # 5 de 35 corridas de intervención fallan (14 %): bajo el 20 %, el experimento termina.
+    assert await run_experiment(eid, settings=S(), **_kw(store, eng)) == "done"
+    assert sorted(i for c, i in eng.calls if c == "SRC:g2.com") == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    alerts = (await store.get_experiment(eid))["report"]["quality"]["alerts"]
+    assert "Only 0 of 5 runs succeeded in SRC:g2.com" in alerts
+    # Reanudar no repite lo que ya agotó sus dos intentos.
+    n = len(eng.calls)
+    assert await run_experiment(eid, settings=S(), **_kw(store, eng)) == "done" and len(eng.calls) == n
+
+async def test_resume_with_larger_n_b0_adds_no_runs(store):
+    eid = await _new(store)
+    eng = ScriptedEngine(_brands)
+    assert await run_experiment(eid, settings=S(max_experiment_usd=0.05), **_kw(store, eng)) == "paused_budget"
+    assert await run_experiment(eid, settings=S(n_b0=20), **_kw(store, eng)) == "done"
+    runs = await store.runs(eid)
+    assert sum(1 for r in runs if r["code"] == "B0") == 10 and len(eng.calls) == len(set(eng.calls))

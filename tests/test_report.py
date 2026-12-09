@@ -186,3 +186,21 @@ def test_leader_brand_tie_and_none():
     assert leader_brand(b0(["zeta", "alpha"], ["zeta", "alpha"]), AL) == "alpha"
     assert leader_brand(b0([], []), AL) is None
     assert leader_brand([], AL) is None
+
+
+def test_alert_for_arm_with_fewer_than_half_ok_runs():
+    rs = scenario()
+    for i in range(4):   # 1 de 4: alerta
+        x = run("SRC:ghost.example", "source", i, ["monday"], target="ghost.example", blocked=["ghost.example"])
+        if i:
+            x.update(status="error", results=None, brands=None)
+        rs.append(x)
+    for i in range(4):   # 2 de 4: exactamente la mitad, sin alerta
+        x = run("SRC:half.example", "source", i, ["monday"], target="half.example", blocked=["half.example"])
+        if i >= 2:
+            x.update(status="error", results=None, brands=None)
+        rs.append(x)
+    exp = {**EXP, "sources": [*EXP["sources"], "ghost.example", "half.example"]}
+    alerts = build_report(exp, rs, aliases=AL)["quality"]["alerts"]
+    assert "Only 1 of 4 runs succeeded in SRC:ghost.example" in alerts
+    assert not any("half.example" in a for a in alerts)

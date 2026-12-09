@@ -189,3 +189,7 @@ async def test_failure_on_first_request_has_zero_partial_cost():
     with pytest.raises(ValueError) as ei:
         await _engine(client).run(RunRequest("q", "B0", 0))
     assert ei.value.partial_cost_usd == 0.0 and ei.value.partial_usage == Usage()
+
+
+def test_only_live_engine_charges():
+    assert ClaudeEngine.charges is True and ReplayEngine.charges is False

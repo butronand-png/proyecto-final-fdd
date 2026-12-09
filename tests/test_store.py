@@ -126,3 +126,17 @@ async def test_set_brand_and_list_order(store, exp):
     assert (await store.get_experiment(eid2))["brand"] == "acme"
     assert [e["id"] for e in await store.list_experiments(limit=1)] == [eid2]
     assert [e["id"] for e in await store.list_experiments()] == [eid2, exp]
+
+
+async def test_nul_characters_are_stripped_everywhere(store, exp):
+    await store.ensure_arms(exp, baseline_arms(2, 1))
+    res = RunResult(text="a\x00b", results=[{"url": "https://g2.com/x", "domain": "g2.com", "title": "t\x00t"}],
+                    cited=[{"url": "https://g2.com/\x00", "title": "c\x00"}], usage=Usage(1000, 100, 1),
+                    cost_usd=0.01, stop_reason="end_turn", search_errors=["e\x00r"])
+    await store.finish_run(f"{exp}|B0|0", res, [{"brand": "h\x00ub", "raw": "h\x00ub", "label": "recommended", "rank": 1}], 0.0)
+    await store.fail_run(f"{exp}|B0|1", "bo\x00om")
+    runs = {r["key"]: r for r in await store.runs(exp)}
+    ok = runs[f"{exp}|B0|0"]
+    assert ok["status"] == "ok" and ok["text"] == "ab" and ok["results"][0]["title"] == "tt"
+    assert ok["cited"][0]["title"] == "c" and ok["brands"][0]["brand"] == "hub"
+    assert runs[f"{exp}|B0|1"]["error"] == "boom"

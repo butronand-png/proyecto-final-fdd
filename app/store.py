@@ -45,6 +45,17 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _strip_nul(value: Any) -> Any:
+    """Quita el carácter NUL de toda cadena, recursivamente: Postgres lo rechaza en TEXT y en JSONB."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {k: _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strip_nul(v) for v in value]
+    return value
+
+
 def _jsonb(value: Any) -> Jsonb | None:
     return None if value is None else Jsonb(value)
 
@@ -188,8 +199,9 @@ class Store:
                    input_tokens = %s, output_tokens = %s, searches = %s,
                    cost_usd = cost_usd + %s
                WHERE key = %s""",
-            (result.text, Jsonb(result.results), Jsonb(result.cited), _jsonb(brands),
-             Jsonb(result.search_errors), result.stop_reason, result.usage.input_tokens,
+            (_strip_nul(result.text), Jsonb(_strip_nul(result.results)), Jsonb(_strip_nul(result.cited)),
+             _jsonb(_strip_nul(brands)), Jsonb(_strip_nul(result.search_errors)), result.stop_reason,
+             result.usage.input_tokens,
              result.usage.output_tokens, result.usage.searches, result.cost_usd + extract_cost, key),
         )
 
@@ -199,7 +211,7 @@ class Store:
             """UPDATE run SET status = 'error', error = %s, attempts = attempts + 1,
                    cost_usd = cost_usd + %s, finished_at = now()
                WHERE key = %s""",
-            (error, cost_usd, key),
+            (_strip_nul(error), cost_usd, key),
         )
 
     async def runs(self, id: int) -> list[dict]:
