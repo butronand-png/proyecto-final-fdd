@@ -1,0 +1,26 @@
+# Secretos: nunca se suben
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Sistema, R y editores
+.DS_Store
+.Rhistory
+.RData
+.Rproj.user/
+.idea/
+.vscode/
+
+# Configuración local de Claude Code
+.claude/
+
+# Respaldos de base de datos
+*.dump
