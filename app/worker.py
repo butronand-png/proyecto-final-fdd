@@ -20,6 +20,10 @@ async def startup(ctx: dict) -> None:
     ctx["engine"] = make_engine(settings)
     ctx["extractor"] = make_extractor(settings)
     ctx["limiter"] = RedisWindowLimiter(ctx["redis"], settings.runs_per_minute)
+    # Tras una caída dura (OOM, SIGKILL) arq deja la llave `in-progress` hasta ~6 h y bloquearía el re-encolado.
+    # Es seguro borrarla: hay un solo worker con max_jobs=1 y, aun con dos, try_lock devuelve "busy".
+    async for key in ctx["redis"].scan_iter(match="arq:in-progress:exp-*"):
+        await ctx["redis"].delete(key)
     # Tras una caída o reinicio: re-encola lo que quedó `queued` o `running` (arq deduplica por _job_id).
     for exp_id in await store.resumable_experiment_ids():
         await ctx["redis"].enqueue_job("experiment_job", exp_id, _job_id=f"exp-{exp_id}")
@@ -54,4 +58,4 @@ class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     job_timeout = 6 * 3600
     max_jobs = 1
-    keep_result = 3600
+    keep_result = 0  # el estado vive en Postgres; guardar el resultado bloquearía re-encolar el mismo exp-{id}

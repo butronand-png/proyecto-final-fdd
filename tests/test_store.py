@@ -1,8 +1,11 @@
+import asyncio
+import psycopg
 import pytest
 from datetime import datetime, timedelta, timezone
 from app.arms import baseline_arms
 from app.engine import RunResult
 from app.pricing import Usage
+from app.store import Store
 pytestmark = pytest.mark.db
 
 def _result(cost=0.0152):
@@ -140,3 +143,14 @@ async def test_nul_characters_are_stripped_everywhere(store, exp):
     assert ok["status"] == "ok" and ok["text"] == "ab" and ok["results"][0]["title"] == "tt"
     assert ok["cited"][0]["title"] == "c" and ok["brands"][0]["brand"] == "hub"
     assert runs[f"{exp}|B0|1"]["error"] == "boom"
+
+
+async def test_apply_schema_concurrent_from_two_stores(store):
+    async with await psycopg.AsyncConnection.connect(store.dsn, autocommit=True) as conn:
+        await conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    other = await Store.open(store.dsn)
+    try:
+        await asyncio.gather(store.apply_schema(), other.apply_schema())
+        assert await store.list_experiments() == []
+    finally:
+        await other.close()

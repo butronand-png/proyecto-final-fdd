@@ -60,6 +60,9 @@ def _jsonb(value: Any) -> Jsonb | None:
     return None if value is None else Jsonb(value)
 
 
+SCHEMA_LOCK_KEYS = (7301, 1)  # dos int4 para pg_advisory_xact_lock(int4, int4)
+
+
 class Store:
     def __init__(self, pool: AsyncConnectionPool, dsn: str) -> None:
         self._pool = pool
@@ -79,7 +82,11 @@ class Store:
     async def apply_schema(self) -> None:
         sql = SCHEMA_PATH.read_text(encoding="utf-8")
         async with self._pool.connection() as conn:
-            await conn.execute(sql)  # type: ignore[arg-type]
+            # Una transacción con candado: web y worker pueden aplicar el esquema a la vez en el primer arranque
+            # (IF NOT EXISTS no es seguro ante carreras). La forma de dos int4 vive en otro espacio que try_lock(id).
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (SCHEMA_LOCK_KEYS[0], SCHEMA_LOCK_KEYS[1]))
+                await conn.execute(sql)  # type: ignore[arg-type]
 
     async def _fetchall(self, sql: str, params: Sequence[Any] | None = None) -> list[dict]:
         async with self._pool.connection() as conn:
