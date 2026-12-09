@@ -11,7 +11,7 @@ Vas a leer 200 respuestas reales de Claude y anotar qué marcas recomienda cada 
 
 ## Cómo abrir y llenar
 
-1. Abre `muestra.csv` en Google Sheets (Archivo → Importar → Subir, "Reemplazar hoja de cálculo"; separador: coma). Excel también sirve, pero revisa que los acentos se vean bien.
+1. Abre `muestra.csv` en **Google Sheets** (Archivo → Importar → Subir, "Reemplazar hoja de cálculo"; separador: coma). Es la forma recomendada: Excel suele desarmar los acentos y las celdas de `answer` con saltos de línea. Si aun así usas Excel, no abras el archivo con doble clic: usa Datos → Desde texto/CSV, con origen de archivo UTF-8.
 2. Crea una hoja nueva (o un archivo nuevo) con los encabezados de `plantilla.csv`: `run_key`, `brand`, `label`, `rank`.
 3. Lee cada respuesta de la columna `answer`. Por **cada marca** que aparezca, agrega una fila:
    - `run_key`: copia el de la respuesta, exactamente igual.
@@ -30,6 +30,8 @@ Vas a leer 200 respuestas reales de Claude y anotar qué marcas recomienda cada 
 | Recomendada solo para otro segmento ("si fueras enterprise, usa X") | **Condicional** (`condicional`): se guarda la etiqueta y cuenta como no recomendada en la métrica principal |
 | Desaconsejada, o citada solo como fuente | **No recomendada** (`no_recomendada`) |
 | X en consultas "alternatives to X" | **No recomendada** (`no_recomendada`; es lo que se quiere reemplazar) |
+
+Nota: "citada solo como fuente" se refiere a marcas que la respuesta nombra solo como fuente, no a la columna `cited_domains` (esa columna es solo contexto y no se etiqueta).
 
 Si dudas entre dos etiquetas, elige la que describa mejor cómo la presenta la respuesta a quien pregunta, y sigue. No inventes etiquetas nuevas.
 
@@ -81,7 +83,7 @@ Dashlane y Keeper son `recomendada` con matices (más caras, pero siguen present
 
 ## Cómo guardar tu archivo
 
-Exporta tu hoja como CSV en UTF-8 (en Google Sheets: Archivo → Descargar → Valores separados por comas (.csv)). Nómbralo exactamente `etiquetas_emiliano.csv`. Revisa que la primera fila sea `run_key,brand,label,rank`.
+Exporta tu hoja desde Google Sheets como CSV (Archivo → Descargar → Valores separados por comas (.csv)); Google Sheets lo guarda en UTF-8. Nómbralo exactamente `etiquetas_emiliano.csv`. Revisa que la primera fila sea `run_key,brand,label,rank`.
 
 ## Cómo entregar
 
