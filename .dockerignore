@@ -1,0 +1,10 @@
+.git
+.venv
+**/.venv
+.env
+.env.*
+!.env.example
+.superpowers
+.claude
+**/__pycache__
+.pytest_cache
