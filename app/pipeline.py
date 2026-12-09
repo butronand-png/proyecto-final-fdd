@@ -1,0 +1,175 @@
+"""Pipeline de un experimento: línea base, elección de marca, intervenciones y reporte.
+
+`run_experiment` se puede llamar otra vez después de una caída, una pausa por gasto o un reinicio:
+nunca paga dos veces la misma corrida ni agrega brazos al reanudar. No toma el candado del
+experimento (lo toma el worker).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from datetime import datetime, timezone
+
+from app.arms import baseline_arms, intervention_arms
+from app.domains import normalize_source
+from app.engine import ReplayMiss, RunRequest
+from app.extract import AliasMap
+from app.pricing import COST_RUN_SEARCH
+from app.report import build_report, leader_brand
+
+log = logging.getLogger(__name__)
+
+BASELINE_KINDS = ("baseline", "no_search")
+INTERVENTION_KINDS = ("source", "dose", "placebo", "placebo_dose")
+MAX_FAILED_SHARE = 0.2
+
+OK, PAUSED, ERROR = "ok", "paused_budget", "error"
+
+
+class _Budget:
+    """Gasto local de una fase. Cada corrida reserva `COST_RUN_SEARCH` antes de lanzarse."""
+
+    def __init__(self, today: float, experiment: float, max_daily: float, max_experiment: float):
+        self.today, self.experiment = today, experiment
+        self.max_daily, self.max_experiment = max_daily, max_experiment
+        self.paused = False
+
+    def try_reserve(self) -> bool:
+        """Sin `await`: la revisión y la reserva son atómicas entre tareas."""
+        if self.paused:
+            return False
+        if (self.today + COST_RUN_SEARCH > self.max_daily
+                or self.experiment + COST_RUN_SEARCH > self.max_experiment):
+            self.paused = True
+            return False
+        self.today += COST_RUN_SEARCH
+        self.experiment += COST_RUN_SEARCH
+        return True
+
+    def settle(self, actual: float) -> None:
+        """Cambia la reserva por el costo real."""
+        self.today += actual - COST_RUN_SEARCH
+        self.experiment += actual - COST_RUN_SEARCH
+
+
+def _midnight_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+async def _run_one(run: dict, *, query: str, store, engine, extractor, limiter, budget: _Budget) -> None:
+    key = run["key"]
+    actual = 0.0
+    try:
+        await limiter.acquire()
+        try:
+            result = await engine.run(RunRequest(query, run["code"], run["idx"], tuple(run["blocked"]), run["search"]))
+        except ReplayMiss:
+            await store.fail_run(key, "not in replay recording")
+            return
+        except Exception as e:  # una falla no cancela a las demás; CancelledError sí se propaga
+            actual = getattr(e, "partial_cost_usd", 0.0) or 0.0
+            await store.fail_run(key, f"{type(e).__name__}: {e}"[:300], actual)
+            return
+
+        brands, extract_cost = result.brands, 0.0
+        if brands is None:
+            try:
+                labels, extract_cost = await extractor.extract(query, result.text)
+            except Exception as e:
+                actual = result.cost_usd  # el motor ya cobró
+                await store.fail_run(key, f"{type(e).__name__}: {e}"[:300], actual)
+                return
+            brands = [b.to_json() for b in labels]
+        actual = result.cost_usd + extract_cost
+        await store.finish_run(key, result, brands, extract_cost)
+    finally:
+        budget.settle(actual)
+
+
+async def _run_phase(exp_id: int, phase: str, kinds: tuple[str, ...], *, exp: dict, store, engine, extractor,
+                     limiter, settings) -> str:
+    """Una pasada sobre las corridas pendientes de `kinds`. Devuelve ok, paused_budget o error."""
+    pending = await store.pending_runs(exp_id, kinds)
+    random.Random(f"{exp_id}:{phase}").shuffle(pending)
+    budget = _Budget(await store.spent_since(_midnight_utc()), await store.spent_experiment(exp_id),
+                     settings.max_daily_usd, settings.max_experiment_usd)
+    sem = asyncio.Semaphore(settings.max_concurrency)
+
+    async def task(run: dict) -> None:
+        async with sem:
+            if not budget.try_reserve():
+                return
+            await _run_one(run, query=exp["query"], store=store, engine=engine, extractor=extractor,
+                           limiter=limiter, budget=budget)
+
+    outcomes = await asyncio.gather(*(task(r) for r in pending), return_exceptions=True)
+    failures = [o for o in outcomes if isinstance(o, BaseException)]
+    if failures:
+        raise failures[0]
+    if budget.paused:
+        await store.set_status(exp_id, "paused_budget")
+        return PAUSED
+
+    runs = [r for r in await store.runs(exp_id) if r["kind"] in kinds]
+    n, m = len(runs), sum(1 for r in runs if r["status"] == "error")
+    if m > MAX_FAILED_SHARE * n:
+        await store.set_status(exp_id, "error", error=f"{m} of {n} failed runs in {phase}")
+        return ERROR
+    return OK
+
+
+def _b0_domains(runs: list[dict]) -> list[set[str]]:
+    return [{x["domain"] for x in r["results"] or []} for r in runs if r["code"] == "B0" and r["status"] == "ok"]
+
+
+async def run_experiment(exp_id: int, *, store, engine, extractor, limiter, settings) -> str:
+    """Lleva un experimento hasta `done`, `error` o `paused_budget`. Se puede reanudar llamándolo otra vez."""
+    exp = await store.get_experiment(exp_id)
+    if exp is None:
+        raise ValueError(f"experiment {exp_id} not found")
+    if exp["status"] == "done":
+        return "done"
+    deps = dict(store=store, engine=engine, extractor=extractor, limiter=limiter, settings=settings)
+
+    # 1. Línea base: B0 y SB.
+    await store.set_status(exp_id, "running", phase="baseline")
+    await store.ensure_arms(exp_id, baseline_arms(settings.n_b0, settings.n_sb))
+    outcome = await _run_phase(exp_id, "baseline", BASELINE_KINDS, exp=exp, **deps)
+    if outcome != OK:
+        return outcome
+
+    # 2. Modo estudio: la marca es la más recomendada en B0.
+    if exp["brand"] is None:
+        b0_ok = [r for r in await store.runs(exp_id) if r["code"] == "B0" and r["status"] == "ok"]
+        leader = leader_brand(b0_ok, AliasMap.for_experiment(None, [], exp["competitors"] or []))
+        if leader is None:
+            await store.set_status(exp_id, "error", error="no brands recommended in baseline")
+            return ERROR
+        await store.set_brand(exp_id, leader)
+        exp = await store.get_experiment(exp_id)
+
+    # 3. Intervenciones. Los brazos se calculan una sola vez: el pool crece y cambiaría los placebos.
+    await store.set_status(exp_id, "running", phase="interventions")
+    runs = await store.runs(exp_id)
+    if not any(r["kind"] in INTERVENTION_KINDS for r in runs):
+        b0_domains = _b0_domains(runs)
+        await store.add_to_pool(set().union(*b0_domains))
+        arms, notes = intervention_arms(
+            sources=[normalize_source(s) for s in exp["sources"] or []],
+            b0_domains=b0_domains, pool=await store.pool(), seed=exp["query"], n_arm=settings.n_arm,
+        )
+        await store.add_notes(exp_id, notes)  # antes que los brazos: una caída entre ambos no pierde notas
+        await store.ensure_arms(exp_id, arms)
+    outcome = await _run_phase(exp_id, "interventions", INTERVENTION_KINDS, exp=exp, **deps)
+    if outcome != OK:
+        return outcome
+
+    # 4. Reporte.
+    await store.set_status(exp_id, "running", phase="report")
+    exp = await store.get_experiment(exp_id)
+    aliases = AliasMap.for_experiment(exp["brand"], exp["brand_aliases"] or [], exp["competitors"] or [])
+    report = build_report(exp, await store.runs(exp_id), aliases=aliases)
+    await store.save_report(exp_id, report)
+    await store.set_status(exp_id, "done")
+    return "done"
