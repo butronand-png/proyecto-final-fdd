@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.extract import AliasMap
-from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, _label, build_report, pct
+from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, _label, build_report, leader_brand, pct
 
 
 def run(code, kind, i, brands, domains=(), target=None, dose=None, search=True, stop="end_turn", blocked=()):
@@ -155,3 +155,34 @@ def test_report_is_strict_json():
     r = build_report(EXP, scenario(), aliases=AL)
     assert json.loads(json.dumps(r, allow_nan=False)) == r
     assert r["date"] == "2026-12-12" and r["n_runs"] == len(scenario())
+
+
+def test_exact_ten_point_diff_is_possible_effect_despite_float_error():
+    # 9/30 - 8/40 es exactamente 0.10 pero en flotantes da 0.09999999999999998
+    rs = [run("B0", "baseline", i, ["monday"] if i < 8 else [], dose=0) for i in range(40)]
+    rs += [run("SRC:x.com", "source", i, ["monday"] if i < 9 else [], target="x.com", blocked=["x.com"])
+           for i in range(30)]
+    r = build_report({**EXP, "sources": ["x.com"]}, rs, aliases=AL)
+    src = r["sources"][0]
+    assert src["diff"] < 0.10 and pct(src["diff"]) == "10%"
+    assert src["q"] >= 0.10 and src["label"] == LABEL_POSSIBLE
+    assert _label(0.5, 0.09999999999999998) == LABEL_POSSIBLE
+    assert _label(0.5, 0.0999) == LABEL_NONE
+
+
+def test_study_mode_source_target_ip_or_underscore_does_not_crash():
+    rs = scenario()
+    for tgt in ("192.168.0.1", "foo_bar.example.com"):
+        rs += [run(f"SRC:{tgt}", "source", i, [], target=tgt, blocked=[tgt]) for i in range(5)]
+    r = build_report({**EXP, "sources": []}, rs, aliases=AL)
+    s = {x["source"]: x for x in r["sources"]}
+    assert r["mode"] == "study" and s["192.168.0.1"]["n"] == 5 and s["foo_bar.example.com"]["freq_rank"] is None
+
+
+def test_leader_brand_tie_and_none():
+    def b0(*groups):
+        return [run("B0", "baseline", i, list(g)) for i, g in enumerate(groups)]
+    assert leader_brand(b0(["zeta", "alpha"], ["zeta", "alpha"], ["zeta"]), AL) == "zeta"
+    assert leader_brand(b0(["zeta", "alpha"], ["zeta", "alpha"]), AL) == "alpha"
+    assert leader_brand(b0([], []), AL) is None
+    assert leader_brand([], AL) is None

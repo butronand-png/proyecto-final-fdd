@@ -8,7 +8,7 @@ sin NaN).
 import math
 
 from app.arms import domain_frequency
-from app.domains import is_blocked, normalize_source, registrable_domain
+from app.domains import is_blocked, registrable_domain
 from app.extract import AliasMap, recommended_brands
 from app.stats import benjamini_hochberg, cochran_armitage, fisher_two_sided, newcombe_diff, spearman, wilson
 
@@ -20,11 +20,12 @@ Q_THRESHOLD = 0.10
 DIFF_THRESHOLD = 0.10
 LEAK_ALERT = 0.02
 TRUNCATED_ALERT = 0.05
+EPS = 1e-9  # misma tolerancia que `pct`
 
 
 def pct(x: float) -> str:
     """Porcentaje entero; la mitad redondea hacia arriba (0.825 -> "83%")."""
-    return f"{math.floor(x * 100 + 0.5 + 1e-9)}%"
+    return f"{math.floor(x * 100 + 0.5 + EPS)}%"
 
 
 def _label(q: float | None, diff: float | None) -> str:
@@ -32,7 +33,7 @@ def _label(q: float | None, diff: float | None) -> str:
         return LABEL_NONE
     if q < Q_THRESHOLD:
         return LABEL_MOVES
-    if abs(diff) >= DIFF_THRESHOLD:
+    if abs(diff) >= DIFF_THRESHOLD - EPS:  # 9/30 - 8/40 da 0.0999...98 en flotantes
         return LABEL_POSSIBLE
     return LABEL_NONE
 
@@ -71,9 +72,10 @@ def _leak_rate(arm_runs: list[dict]) -> float:
     return leaked / len(ok)
 
 
-def _leader(b0_ok: list[dict], aliases: AliasMap) -> str | None:
+def leader_brand(b0_ok_runs: list[dict], aliases: AliasMap) -> str | None:
+    """Marca canónica con la mayor tasa de recomendación en B0 (empates por nombre); None si ninguna."""
     counts: dict[str, int] = {}
-    for r in b0_ok:
+    for r in b0_ok_runs:
         for b in _recommended(r, aliases):
             counts[b] = counts.get(b, 0) + 1
     if not counts:
@@ -111,7 +113,7 @@ def _sources(arms: dict[str, list[dict]], b0_ok: list[dict], target: str, aliase
         if arm_runs[0]["kind"] != "source":
             continue
         source = arm_runs[0]["target"]
-        dom = registrable_domain(normalize_source(source).host)
+        dom = registrable_domain(source)
         rank = freq.index(dom) + 1 if dom in freq else None
         k, n = _count(_ok(arm_runs), target, aliases)
         rows.append({"source": source, "freq_rank": rank, "retrieved_in_b0": rank is not None,
@@ -191,7 +193,7 @@ def build_report(exp: dict, runs: list[dict], *, aliases: AliasMap) -> dict:
     arms = _by_code(runs)
     b0_ok = _ok(arms.get("B0", []))
     sb_ok = _ok(arms.get("SB", []))
-    leader = _leader(b0_ok, aliases)
+    leader = leader_brand(b0_ok, aliases)
     target = aliases.canonical(exp["brand"]) if exp.get("brand") else (leader or "")
     sources = _sources(arms, b0_ok, target, aliases)
     brands = _brands(exp.get("competitors") or [], target, leader, b0_ok, sb_ok, aliases)
