@@ -37,5 +37,21 @@ services:
       - "127.0.0.1:8000:8000"
     mem_limit: 512m
 
+  worker:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://app:app@db:5432/app
+      REDIS_URL: redis://redis:6379/0
+    command: ["arq", "app.worker.WorkerSettings"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    mem_limit: 512m
+
 volumes:
   pgdata:

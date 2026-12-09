@@ -1,0 +1,57 @@
+"""Worker de arq: corre un experimento a la vez y reanuda los pendientes al arrancar."""
+from __future__ import annotations
+
+from arq.connections import RedisSettings
+
+from app.config import get_settings
+from app.engine import make_engine
+from app.extract import make_extractor
+from app.limiter import RedisWindowLimiter
+from app.pipeline import run_experiment
+from app.store import Store
+
+
+async def startup(ctx: dict) -> None:
+    settings = get_settings()
+    store = await Store.open(settings.database_url)
+    await store.apply_schema()
+    ctx["settings"] = settings
+    ctx["store"] = store
+    ctx["engine"] = make_engine(settings)
+    ctx["extractor"] = make_extractor(settings)
+    ctx["limiter"] = RedisWindowLimiter(ctx["redis"], settings.runs_per_minute)
+    # Tras una caída o reinicio: re-encola lo que quedó `queued` o `running` (arq deduplica por _job_id).
+    for exp_id in await store.resumable_experiment_ids():
+        await ctx["redis"].enqueue_job("experiment_job", exp_id, _job_id=f"exp-{exp_id}")
+
+
+async def shutdown(ctx: dict) -> None:
+    store = ctx.get("store")
+    if store is not None:
+        await store.close()
+
+
+async def experiment_job(ctx: dict, exp_id: int) -> str:
+    store = ctx["store"]
+    # Candado de Postgres por experimento: dos workers nunca corren (ni pagan) el mismo experimento.
+    async with store.try_lock(exp_id) as acquired:
+        if not acquired:
+            return "busy"
+        return await run_experiment(
+            exp_id,
+            store=store,
+            engine=ctx["engine"],
+            extractor=ctx["extractor"],
+            limiter=ctx["limiter"],
+            settings=ctx["settings"],
+        )
+
+
+class WorkerSettings:
+    functions = [experiment_job]
+    on_startup = startup
+    on_shutdown = shutdown
+    redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
+    job_timeout = 6 * 3600
+    max_jobs = 1
+    keep_result = 3600
