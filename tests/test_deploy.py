@@ -519,6 +519,15 @@ def test_readme_tells_to_run_every_script_that_writes_files_on_your_machine():
     assert sorted(re.findall(r"`(\w+)", sentence)) == sorted(writers)
 
 
+def test_readme_promises_a_runs_csv_only_for_reports_that_ran_on_that_server():
+    """O3: un reporte importado (R39) no trae corridas, así que su /r/{token}/runs.csv da 404, y en el VPS eso es todo
+    el estudio público (lo prueba test_web_report.py, test_an_imported_report_has_no_runs_csv)."""
+    text = _readme()
+    assert "each with a CSV of its runs" not in text
+    assert ("A report whose experiment ran on that server also has a CSV of its runs at `/r/{token}/runs.csv`. "
+            "Imported study reports don't, because their runs stay on the machine that ran them.") in text
+
+
 def test_readme_says_that_failed_nights_write_a_line_and_use_up_the_backups():
     """O2: una noche fallida escribe su línea FAILED (también si el volcado muere sin mensaje), y la poda corre igual,
     así que 7 noches fallidas seguidas no dejan ningún respaldo: hay que leer el log."""
