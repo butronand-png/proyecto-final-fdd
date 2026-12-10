@@ -1,11 +1,15 @@
+import asyncio
 import json
 
 import pytest
 
+import scripts.export_replay as export_mod
 from app.arms import baseline_arms
+from app.config import Settings
 from app.engine import ReplayEngine, RunRequest, RunResult
 from app.pricing import Usage
 from scripts.export_replay import export_replay
+from tests.conftest import TEST_DSN
 
 pytestmark = pytest.mark.db
 
@@ -23,6 +27,7 @@ async def test_export_replay_roundtrip(store, exp, tmp_path):
     await store.finish_run(f"{exp}|B0|0", _result("primera ñandú"), brands, 0.0004)
     await store.finish_run(f"{exp}|B0|1", _result("segunda"), [{"brand": "hubspot", "label": "conditional"}], 0.0)
     await store.fail_run(f"{exp}|B0|2", "boom", 0.01)
+    await store.set_status(exp, "done")
     out = tmp_path / "demo.jsonl"
 
     assert await export_replay(store, exp, out) == 2
@@ -68,3 +73,99 @@ async def test_export_replay_survives_unicode_line_separators(store, exp, tmp_pa
 async def test_export_replay_missing_experiment(store, tmp_path):
     with pytest.raises(ValueError, match="999"):
         await export_replay(store, 999, tmp_path / "x.jsonl")
+
+
+async def _two_ok_runs(store, exp, *, done=True):
+    await store.ensure_arms(exp, baseline_arms(2, 0)[:1])
+    for i in range(2):
+        await store.finish_run(f"{exp}|B0|{i}", _result(f"r{i}"), [{"brand": "monday", "label": "recommended"}], 0.0)
+    if done:
+        await store.set_status(exp, "done")
+
+
+async def test_export_replay_refuses_an_unfinished_experiment(store, exp, tmp_path):
+    await _two_ok_runs(store, exp, done=False)
+    with pytest.raises(ValueError, match=f"experiment {exp} is not done"):
+        await export_replay(store, exp, tmp_path / "demo.jsonl")
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_export_replay_refuses_an_experiment_without_ok_runs(store, exp, tmp_path):
+    await store.ensure_arms(exp, baseline_arms(2, 0)[:1])
+    await store.fail_run(f"{exp}|B0|0", "boom")
+    await store.set_status(exp, "done")
+    with pytest.raises(ValueError, match=f"experiment {exp} has no ok runs"):
+        await export_replay(store, exp, tmp_path / "demo.jsonl")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["demo.json", "demo.txt", "demo"])
+async def test_export_replay_requires_a_jsonl_output(store, exp, tmp_path, name):
+    await _two_ok_runs(store, exp)
+    with pytest.raises(ValueError, match=r"\.jsonl"):
+        await export_replay(store, exp, tmp_path / name)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_export_replay_failure_while_building_leaves_no_file(store, exp, tmp_path, monkeypatch):
+    await _two_ok_runs(store, exp)
+    real, calls = RunResult.to_json, []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("bad run")
+        return real(self)
+
+    monkeypatch.setattr(RunResult, "to_json", flaky)
+    with pytest.raises(RuntimeError, match="bad run"):
+        await export_replay(store, exp, tmp_path / "demo.jsonl")
+    assert list(tmp_path.iterdir()) == []  # ni una grabación a medias ni temporales
+
+
+async def test_export_replay_failure_while_renaming_keeps_the_old_files(store, exp, tmp_path, monkeypatch):
+    await _two_ok_runs(store, exp)
+    out = tmp_path / "demo.jsonl"
+    out.write_text("old recording\n", encoding="utf-8")
+    (tmp_path / "demo.json").write_text("old inputs\n", encoding="utf-8")
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("os.replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        await export_replay(store, exp, out)
+    assert out.read_text(encoding="utf-8") == "old recording\n"
+    assert (tmp_path / "demo.json").read_text(encoding="utf-8") == "old inputs\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["demo.json", "demo.jsonl"]  # sin temporales
+
+
+@pytest.mark.parametrize("case", ["missing", "not_done", "no_ok_runs", "json_output"])
+async def test_export_replay_main_exits_1_and_writes_nothing(store, exp, tmp_path, monkeypatch, capsys, case):
+    monkeypatch.setattr(export_mod, "get_settings", lambda: Settings(_env_file=None, database_url=TEST_DSN))
+    exp_id, out = exp, tmp_path / "demo.jsonl"
+    if case == "missing":
+        exp_id, message = 999, "experiment 999 not found"
+    elif case == "not_done":
+        await _two_ok_runs(store, exp, done=False)
+        message = f"experiment {exp} is not done (status 'queued')"
+    elif case == "no_ok_runs":
+        await store.set_status(exp, "done")
+        message = f"experiment {exp} has no ok runs to export"
+    else:
+        await _two_ok_runs(store, exp)
+        out, message = tmp_path / "demo.json", "the output must be a .jsonl file"
+
+    assert await asyncio.to_thread(export_mod.main, [str(exp_id), str(out)]) == 1
+    assert message in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_export_replay_main_writes_both_files(store, exp, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(export_mod, "get_settings", lambda: Settings(_env_file=None, database_url=TEST_DSN))
+    await _two_ok_runs(store, exp)
+    out = tmp_path / "sub" / "demo.jsonl"
+    assert await asyncio.to_thread(export_mod.main, [str(exp), str(out)]) == 0
+    assert capsys.readouterr().out == f"Wrote 2 runs to {out} and the inputs to {out.with_name('demo.json')}\n"
+    assert sorted(p.name for p in out.parent.iterdir()) == ["demo.json", "demo.jsonl"]
+    assert {p.stat().st_mode & 0o777 for p in out.parent.iterdir()} == {0o644}
