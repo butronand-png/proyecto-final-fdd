@@ -33,7 +33,7 @@ from app.web.common import render
 from app.web.formatting import pct_interval, pts, pts_interval, pvalue, rho, verdict
 from app.web.public import public_router
 from app.web.report import report_router
-from app.web.security import Hits, MemoryHits, RedisHits, csrf_token
+from app.web.security import Hits, MemoryHits, NoStoreAdmin, RedisHits, csrf_token
 from app.web.study import study_router
 
 WEB_DIR = Path(__file__).parent
@@ -114,6 +114,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
 
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key,
                        https_only=settings.environment == "prod", same_site="lax")
+    app.add_middleware(NoStoreAdmin)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(Exception, _server_error)

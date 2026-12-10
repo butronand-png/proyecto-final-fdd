@@ -849,6 +849,23 @@ async def test_a_listed_experiment_that_is_not_a_study_can_still_be_removed(stor
 
 
 @pytest.mark.db
+async def test_admin_responses_are_never_stored_by_the_browser(store, tmp_path):
+    # P3: la página del admin lleva enlaces secretos, preguntas de clientes y el token CSRF; con no-store, el botón
+    # de atrás o la caché de una máquina compartida no la muestran después de cerrar la sesión.
+    eid = await _experiment(store, status="done")
+    async with _client(_app(store, tmp_path)) as c:
+        pages = {"logged out": await c.get("/admin"), "login": await c.get("/admin/login")}
+        await login(c)
+        pages.update({"list": await c.get("/admin"), "detail": await c.get(f"/admin/experiments/{eid}"),
+                      "progress": await c.get(f"/admin/experiments/{eid}/progress"),
+                      "missing": await c.get("/admin/experiments/999999")})
+        public = await c.get("/methodology")
+    assert [pages[k].status_code for k in pages] == [303, 200, 200, 200, 200, 404]
+    assert {k: r.headers.get("cache-control") for k, r in pages.items()} == dict.fromkeys(pages, "no-store")
+    assert "cache-control" not in public.headers  # solo el admin
+
+
+@pytest.mark.db
 async def test_errors_are_html_pages_with_a_fixed_message(store, tmp_path):
     eid = await _experiment(store, status="done")
     async with _client(_app(store, tmp_path)) as c:

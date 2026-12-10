@@ -1,4 +1,4 @@
-"""Seguridad de la web: sesión de admin, CSRF y el contador de intentos por IP.
+"""Seguridad de la web: sesión de admin, CSRF, el contador de intentos por IP y `Cache-Control` del admin.
 
 La sesión es la cookie firmada de Starlette (`SessionMiddleware`). Guarda la marca de admin, una marca de la
 contraseña con la que se entró y un token CSRF por sesión, que cada formulario manda en el campo oculto `csrf`.
@@ -13,6 +13,8 @@ from collections.abc import Callable
 from typing import Protocol
 
 from fastapi import HTTPException, Request, status
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 LOGIN_PATH = "/admin/login"
 _ADMIN = "admin"
@@ -83,6 +85,31 @@ def start_admin_session(request: Request) -> None:
 
 def end_session(request: Request) -> None:
     request.session.clear()
+
+
+class NoStoreAdmin:
+    """Middleware ASGI: toda respuesta bajo /admin, la de acceso incluida, lleva `Cache-Control: no-store` (P3).
+
+    Las páginas del admin traen enlaces secretos de reportes, preguntas de clientes y el token CSRF: sin esto, el
+    botón de atrás o la caché de una máquina compartida las muestran después de cerrar la sesión. Un 500 lo arma
+    `ServerErrorMiddleware`, que va por fuera de este middleware; su página no trae datos.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if path != "/admin" and not path.startswith("/admin/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
 
 
 def client_ip(request: Request) -> str:
