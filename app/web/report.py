@@ -178,9 +178,10 @@ NO_SPEARMAN = {
 
 
 def freq_vs_cause(fvc: dict, subject: str | None = None) -> str:
-    """La fuente que más movió la tasa y su lugar por frecuencia en B0 (compartido si empata, R88), y el Spearman
-    siempre que lo hay (spec 19.4: con al menos 3 fuentes recuperadas en B0), aunque ninguna fuente haya movido la
-    tasa (R64); si no lo hay, por qué."""
+    """De las fuentes que mueven la tasa (q < 0.10), la de mayor efecto (`effect_key`, la llave de /study) y su lugar
+    por frecuencia en B0 (compartido si empata, R88). La frase dice entre cuáles se elige (S9): /study toma el mayor
+    efecto de todas las fuentes medidas. Luego el Spearman siempre que lo hay (spec 19.4: con al menos 3 fuentes
+    recuperadas en B0), aunque ninguna fuente haya movido la tasa (R64); si no lo hay, por qué."""
     whose = _whose(subject)
     top, spearman = fvc["top_causal"], fvc["spearman"]
     if top is not None:
@@ -188,7 +189,7 @@ def freq_vs_cause(fvc: dict, subject: str | None = None) -> str:
         place = f"tied for #{rank}" if fvc["top_causal_freq_tied"] else f"#{rank}"
         where = (f"it was {place} by how often Claude retrieved it in the baseline" if rank is not None
                  else "it was not retrieved in the baseline")
-        text = f"{top} moved {whose} rate the most; {where}."
+        text = f"Of the sources that moved {whose} rate detectably, {top} had the largest effect; {where}."
     else:
         text = f"No source moved {whose} rate detectably at this sample size."
     if spearman is None:

@@ -167,7 +167,8 @@ async def test_report_page_shows_the_report_in_order(store, tmp_path):
     # Las secciones en el orden del brief: encabezado, titular, marcas, fuentes (y la nota del redondeo), placebos,
     # dosis, frecuencia contra causa, calidad y avisos.
     order = ["<h1>best crm for agencies?</h1>", HEADLINE, "Who Claude recommends", "not retrieved in baseline",
-             ROUNDING, PLACEBO_LINE, "What holds up the leader", "g2.com moved your rate the most",
+             ROUNDING, PLACEBO_LINE, "What holds up the leader",
+             "Of the sources that moved your rate detectably, g2.com had the largest effect",
              "Measurement quality", *NOTICES]
     positions = [page.find(marker) for marker in order]
     assert -1 not in positions and positions == sorted(positions), dict(zip(order, positions))
@@ -267,9 +268,10 @@ async def test_dose_curve_has_its_data_chart_and_table(store, tmp_path):
 async def test_frequency_against_cause_and_quality(store, tmp_path):
     _, token = await _done(store)
     page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
-    assert ("g2.com moved your rate the most; it was #1 by how often Claude retrieved it in the baseline. "
-            "Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a Spearman "
-            "correlation of 0.50.") in " ".join(page.split())
+    # S9: la frase dice entre cuáles elige, las que mueven la tasa, con la llave de /study (R74).
+    assert ("Of the sources that moved your rate detectably, g2.com had the largest effect; it was #1 by how often "
+            "Claude retrieved it in the baseline. Across the sources Claude retrieved in the baseline, retrieval "
+            "frequency and effect size had a Spearman correlation of 0.50.") in " ".join(page.split())
     assert "Replay mode — no API cost" in page and "USD" not in page
     assert "No quality alerts." in page
     assert "<h2>Notes</h2>" not in page  # el reporte no trae notas
@@ -294,8 +296,8 @@ async def test_the_top_source_was_not_retrieved_in_the_baseline(store, tmp_path)
     _, token = await _done(store, runs=runs)
     text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
     assert "Your recommendation rate fell from 83% to 13% when nobody.example was blocked." in text
-    assert ("nobody.example moved your rate the most; it was not retrieved in the baseline. "
-            + SPEARMAN.format("−1.00")) in text
+    assert ("Of the sources that moved your rate detectably, nobody.example had the largest effect; it was not "
+            "retrieved in the baseline. " + SPEARMAN.format("−1.00")) in text
 
 
 @pytest.mark.db
@@ -338,13 +340,14 @@ def test_frequency_sentence_branches_name_the_brand_in_study_mode():
     assert freq_vs_cause(fvc(None, None, 0.4), "HubSpot") == (
         "No source moved HubSpot's rate detectably at this sample size. " + SPEARMAN.format("0.40"))
     assert freq_vs_cause(fvc("g2.com", 2, None, "fewer_than_3"), "HubSpot") == (
-        "g2.com moved HubSpot's rate the most; it was #2 by how often Claude retrieved it in the baseline. "
-        + NOTHING_TO_COMPARE)
+        "Of the sources that moved HubSpot's rate detectably, g2.com had the largest effect; it was #2 by how often "
+        "Claude retrieved it in the baseline. " + NOTHING_TO_COMPARE)
     assert freq_vs_cause(fvc("g2.com", 1, None, "equal_retrieval", tied=True), "HubSpot") == (
-        "g2.com moved HubSpot's rate the most; it was tied for #1 by how often Claude retrieved it in the baseline. "
-        + SAME_RETRIEVAL)
+        "Of the sources that moved HubSpot's rate detectably, g2.com had the largest effect; it was tied for #1 by "
+        "how often Claude retrieved it in the baseline. " + SAME_RETRIEVAL)
     assert freq_vs_cause(fvc("g2.com", None, -0.004)) == (
-        "g2.com moved your rate the most; it was not retrieved in the baseline. " + SPEARMAN.format("0.00"))
+        "Of the sources that moved your rate detectably, g2.com had the largest effect; it was not retrieved in the "
+        "baseline. " + SPEARMAN.format("0.00"))
 
 
 @pytest.mark.db
@@ -408,15 +411,16 @@ async def test_sources_retrieved_in_every_baseline_run_share_first_place_on_the_
     assert len(sources) == 5 and all(" Retrieved in baseline: #1 (tied), in 60 of 60 runs " in row for row in sources)
     assert ("fluidcrm.io Retrieved in baseline: #1 (tied), in 60 of 60 runs Moves the leader's rate 50% −30 pts "
             "[−49, −9] pts") in sources
-    assert ("fluidcrm.io moved hubspot's rate the most; it was tied for #1 by how often Claude retrieved it in the "
-            "baseline. " + SAME_RETRIEVAL) in _visible(page)
+    assert ("Of the sources that moved hubspot's rate detectably, fluidcrm.io had the largest effect; it was tied for "
+            "#1 by how often Claude retrieved it in the baseline. " + SAME_RETRIEVAL) in _visible(page)
     assert "Spearman" not in page
 
 
 @pytest.mark.db
 async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     # Modo estudio: sin marca ni fuentes; el pipeline deja como marca la más recomendada en B0 (aquí ya puesta).
-    # En las fuentes del escenario nadie recomienda a hubspot, así que todas mueven su tasa.
+    # En las fuentes del escenario nadie recomienda a hubspot, así que todas mueven su tasa, con el mismo efecto y la
+    # misma q: el titular y la frase nombran la más recuperada en B0, g2.com, como la fila de /study (R74).
     _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []})
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     text = _visible(page)
@@ -426,15 +430,15 @@ async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("hubspot (leader)", "leader")]
     # Nadie escribió esta marca: ninguna frase dice "your"; nombran la marca analizada.
     assert re.search(r"\byour\b", text, re.I) is None, text
-    assert "hubspot's recommendation rate fell from 95% to 0% when capterra.com was blocked." in text
+    assert "hubspot's recommendation rate fell from 95% to 0% when g2.com was blocked." in text
     assert ("hubspot's recommendation rate with each source blocked, and the effect: that rate minus hubspot's "
             "baseline rate, in percentage points, with a 95% interval.") in text
     assert "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate 0% −95 pts [−99, −79] pts" in (
         _rows(page))
     assert ("Placebo arms (domains Claude did not retrieve for this question) changed hubspot's rate by "
             "−95 pts (PL:placebo-a.com) and −95 pts (P16).") in text
-    assert ("capterra.com moved hubspot's rate the most; it was #3 by how often Claude retrieved it in the "
-            "baseline.") in text
+    assert ("Of the sources that moved hubspot's rate detectably, g2.com had the largest effect; it was #1 by how "
+            "often Claude retrieved it in the baseline.") in text
     assert 'class="verdict verdict-moves"' in page  # la clase sigue a la etiqueta guardada
 
 
@@ -505,7 +509,7 @@ async def test_a_study_names_its_brand_as_claude_wrote_it(store, tmp_path):
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     text = _visible(page)
     assert "Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline." in text
-    assert "HubSpot's recommendation rate fell from 95% to 0% when capterra.com was blocked." in text
+    assert "HubSpot's recommendation rate fell from 95% to 0% when g2.com was blocked." in text
     assert "HubSpot Leader 95% [83%, 99%] 90% [70%, 97%]" in _rows(page)
     assert [s["label"] for s in _dose(page)["series"]] == ["HubSpot (leader)"]
     assert "hubspot" not in text and "HubSpot CRM" not in text

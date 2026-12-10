@@ -25,6 +25,7 @@ LEAK_ALERT = 0.02
 TRUNCATED_ALERT = 0.05
 EPS = 1e-9  # misma tolerancia que `pct`
 DIGITS = 9  # |diff| se compara redondeado: k/30 − k0/60 de signo contrario difiere a veces solo en el último bit
+NO_Q = 2  # en un empate de |diff|, una fuente sin q pierde contra cualquiera que la tenga (q <= 1)
 
 
 def pct(x: float) -> str:
@@ -40,6 +41,14 @@ def _label(q: float | None, diff: float | None) -> str:
     if abs(diff) >= DIFF_THRESHOLD - EPS:  # 9/30 - 8/40 da 0.0999...98 en flotantes
         return LABEL_POSSIBLE
     return LABEL_NONE
+
+
+def effect_key(source: dict) -> tuple:
+    """La llave del mayor efecto, una sola para el reporte (`top_causal`) y para /study (R69, R74): |diff| redondeado a
+    `DIGITS` decimales para que el ruido de los flotantes no decida, de mayor a menor; en un empate, la menor q (sin q
+    al final), luego la recuperada en más corridas de B0 (R88) y luego el nombre. Solo para fuentes con `diff`."""
+    return (-round(abs(source["diff"]), DIGITS), NO_Q if source["q"] is None else source["q"], -source["b0_runs"],
+            source["source"])
 
 
 def _rate(k: int, n: int) -> dict:
@@ -215,7 +224,7 @@ def _freq_vs_causal(sources: list[dict]) -> dict:
     else:
         rho = float(spearman(runs, sizes))
     sig = [s for s in sources if s["q"] is not None and s["q"] < Q_THRESHOLD]
-    top = min(sig, key=lambda s: (-abs(s["diff"]), s["source"])) if sig else None
+    top = min(sig, key=effect_key) if sig else None  # entre las que mueven la tasa (S9), con la llave de /study
     return {"spearman": rho, "spearman_none": why, "top_causal": top["source"] if top else None,
             "top_causal_freq_rank": top["freq_rank"] if top else None,
             "top_causal_freq_tied": top["freq_tied"] if top else False}

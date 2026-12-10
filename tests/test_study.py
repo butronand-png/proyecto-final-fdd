@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import itertools
 import json
 import re
 from contextlib import asynccontextmanager
@@ -30,6 +31,7 @@ from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, build_report
 from app.study import aggregate_study
 from app.web.main import WEB_DIR, create_app
 from app.web.security import MemoryHits
+from app.web.report import freq_vs_cause, headline
 from app.web.study import detectable_sentence, histogram, summary_sentences
 from tests.conftest import TEST_DSN
 from tests.test_report import AL, EXP, run, scenario, with_raws
@@ -114,7 +116,9 @@ def _not_studies() -> list[dict]:
 
 
 def _source(name: str, rank: int | None, diff: float | None, q: float | None, label: str = LABEL_NONE) -> dict:
-    return {"source": name, "freq_rank": rank, "diff": diff, "q": q, "label": label}
+    """Una fuente con su lugar en B0 sin empates: la #1 salió en 60 corridas, la #2 en 55, y así; sin lugar, en 0."""
+    return {"source": name, "freq_rank": rank, "freq_tied": False, "b0_runs": 0 if rank is None else 65 - 5 * rank,
+            "diff": diff, "q": q, "label": label}
 
 
 def _report(sources: list[dict], *, placebos: tuple = (), brand: str = "hubspot", brands: list[dict] | None = None,
@@ -206,6 +210,32 @@ def test_a_tie_of_opposite_sign_goes_to_the_smaller_q_then_to_the_rank_not_to_th
     assert abs(s["capterra.com"]["diff"]) > abs(s["g2.com"]["diff"]) and s["capterra.com"]["q"] == s["g2.com"]["q"]
     study = aggregate_study([by_rank])
     assert (study["rows"][0]["top_by_effect"], study["n_compared"], study["n_top_differs"]) == ("g2.com", 1, 0)
+
+
+def test_the_report_and_the_study_row_name_the_same_largest_effect():
+    # R74: el empate de R69. g2.com (la más recuperada: 60 corridas) y capterra.com (50) bajan a 15 de 30 contra 48 de
+    # 60 en B0: el mismo efecto (−30 pts) y la misma q. La fila de /study y el reporte enlazado (top_causal, el titular y
+    # la frase) nombran la misma fuente, g2.com, porque comparten la llave (`app.report.effect_key`).
+    report = _five_sources({"g2.com": 15, "reddit.com": 24, "capterra.com": 15, "forbes.com": 25, "zapier.com": 23})
+    row = aggregate_study([report])["rows"][0]
+    assert report["freq_vs_causal"]["top_causal"] == row["top_by_effect"] == "g2.com"
+    assert headline(report, "HubSpot") == "HubSpot's recommendation rate fell from 80% to 50% when g2.com was blocked."
+    assert freq_vs_cause(report["freq_vs_causal"], "HubSpot").startswith(
+        "Of the sources that moved HubSpot's rate detectably, g2.com had the largest effect; it was #1 by how often")
+
+
+def test_whenever_the_largest_effect_is_detectable_the_report_names_the_same_source():
+    # La misma llave en los dos lados. Si la fila de /study lleva "Moves your rate", el reporte nombra esa fuente; si
+    # no, el reporte elige solo entre las que mueven la tasa (S9) y la frase lo dice.
+    names = ("g2.com", "reddit.com", "capterra.com", "forbes.com", "zapier.com")
+    detectable = 0
+    for ks in itertools.product((15, 18, 30), repeat=3):
+        report = _five_sources(dict(zip(names, (*ks, 18, 24))))
+        row = aggregate_study([report])["rows"][0]
+        if row["top_by_effect_label"] == LABEL_MOVES:
+            detectable += 1
+            assert report["freq_vs_causal"]["top_causal"] == row["top_by_effect"], ks
+    assert detectable >= 20  # casi todas: el barrido sí ejerce los empates de −30 y de ±20 puntos
 
 
 def test_a_question_whose_most_retrieved_source_has_no_effect_is_listed_but_not_compared():

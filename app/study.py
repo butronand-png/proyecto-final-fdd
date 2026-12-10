@@ -6,12 +6,7 @@ dos listas de efectos, los de las fuentes y los de los placebos.
 """
 from __future__ import annotations
 
-import math
-
-from app.report import LABEL_MOVES
-
-DIGITS = 9  # |diff| se compara redondeado: k/30 − k0/60 de signo contrario difiere a veces solo en el último bit
-NO_Q = 2  # en un empate de |diff|, una fuente sin q pierde contra cualquiera que la tenga (q <= 1)
+from app.report import LABEL_MOVES, effect_key
 
 
 def _top_by_frequency(sources: list[dict]) -> dict | None:
@@ -21,15 +16,11 @@ def _top_by_frequency(sources: list[dict]) -> dict | None:
 
 
 def _top_by_effect(sources: list[dict]) -> dict | None:
-    """La fuente con el mayor efecto en valor absoluto, redondeado a `DIGITS` decimales para que el ruido de los
-    flotantes no decida. Los empates van a la menor q, luego a la más recuperada en B0 (una sin lugar va al final) y
-    luego por nombre: si la #1 empata el mayor efecto, es ella. None si ninguna fuente tiene efecto (todas sin
-    corridas ok)."""
+    """La fuente con el mayor efecto medido, con la llave del reporte (`effect_key`, R74): en un empate de |diff| gana
+    la menor q y luego la más recuperada en B0, así que si la #1 empata el mayor efecto, es ella. Cuenta todas las
+    fuentes medidas, no solo las detectables (R69, R70). None si ninguna tiene efecto (todas sin corridas ok)."""
     measured = [s for s in sources if s["diff"] is not None]
-    if not measured:
-        return None
-    return min(measured, key=lambda s: (-round(abs(s["diff"]), DIGITS), NO_Q if s["q"] is None else s["q"],
-                                        math.inf if s["freq_rank"] is None else s["freq_rank"], s["source"]))
+    return min(measured, key=effect_key) if measured else None
 
 
 def _comparable(sources: list[dict]) -> bool:
