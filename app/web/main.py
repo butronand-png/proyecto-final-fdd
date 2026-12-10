@@ -7,6 +7,7 @@ cliente en `app.web.report`, el sitio público en `app.web.public`) y comparten 
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -34,6 +35,7 @@ from app.web.report import report_router
 from app.web.security import Hits, MemoryHits, RedisHits, csrf_token
 
 WEB_DIR = Path(__file__).parent
+log = logging.getLogger(__name__)
 
 STATUS_LABELS = {"queued": "Queued", "running": "Running", "done": "Done", "error": "Error",
                  "paused_budget": "Paused: spending cap"}
@@ -59,6 +61,16 @@ async def _http_error(request: Request, exc: StarletteHTTPException) -> Response
 async def _invalid_request(request: Request, exc: RequestValidationError) -> Response:
     """Lo que FastAPI respondería con 422 y el detalle en JSON: 400 con el mensaje fijo."""
     return _error_page(request, 400)
+
+
+async def _server_error(request: Request, exc: Exception) -> Response:
+    """Cualquier otra excepción: la página de error en HTML (500, sin detalles) y el traceback al registro.
+
+    Lo que se registra es el método, la ruta y el traceback; nunca el cuerpo de la petición ni sus cabeceras, que
+    en `POST /waitlist` llevan el correo de la persona.
+    """
+    log.error("Unhandled error in %s %s", request.method, request.url.path, exc_info=exc)
+    return _error_page(request, 500)
 
 
 def create_app(settings: Settings | None = None, *, store: Store | None = None, queue: Queue | None = None,
@@ -100,6 +112,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
                        https_only=settings.environment == "prod", same_site="lax")
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(RequestValidationError, _invalid_request)
+    app.add_exception_handler(Exception, _server_error)
     app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 
     @app.get("/healthz")

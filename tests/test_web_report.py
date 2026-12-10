@@ -171,6 +171,19 @@ async def test_report_page_shows_the_report_in_order(store, tmp_path):
 
 
 @pytest.mark.db
+async def test_report_page_footer_says_it_is_not_affiliated_with_anthropic(store, tmp_path):
+    _, token = await _done(store)
+    async with _client(_app(store, tmp_path)) as c:
+        page = (await c.get(f"/r/{token}")).text
+    assert "Not affiliated with or endorsed by Anthropic." in page.split("</main>")[1]
+
+
+def test_the_site_wide_list_indent_does_not_reach_the_quality_alerts():
+    """`.card ul` (0,1,1) le ganaba a `.alerts` (0,1,0) y sangraba los avisos 20 px: `.alerts` debe pesar más."""
+    css = (WEB_DIR / "static/style.css").read_text()
+    assert re.search(r"\.card ul\.alerts\s*\{[^}]*padding:\s*0\s*;", css)
+
+
 async def test_brands_table_uses_the_typed_names_and_marks_the_roles(store, tmp_path):
     exp = {**EXP, "brand": "Monday", "competitors": ["HubSpot|HubSpot CRM"]}
     _, token = await _done(store, exp)

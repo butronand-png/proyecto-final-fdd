@@ -10,19 +10,19 @@
 
 <section class="card">
   <h2>Arms and runs</h2>
-  <p>Each arm is a set of repeated runs of the same question under one condition. With 10 sources an experiment has 590 runs. The public study, which has no customer sources, has 440.</p>
+  <p>Each arm is a set of repeated runs of the same question under one condition. With 10 sources an experiment has {{ runs_client }} runs. The public study, which has no customer sources, has {{ runs_study }}.</p>
   <div class="table-wrap">
     <table>
       <thead>
         <tr><th scope="col">Arm</th><th scope="col">What it blocks</th><th scope="col">Runs</th></tr>
       </thead>
       <tbody>
-        <tr><th scope="row">B0</th><td>Nothing; web search on. The baseline.</td><td class="num">60</td></tr>
-        <tr><th scope="row">SB</th><td>The search tool is off, so Claude answers from memory.</td><td class="num">20</td></tr>
-        <tr><th scope="row">SRC:&lt;source&gt;</th><td>One source you give us, up to 10. In the public study, one arm for each of the 5 domains Claude retrieved most in B0.</td><td class="num">30 each</td></tr>
-        <tr><th scope="row">D2, D4, D8, D16</th><td>The 2, 4, 8 and 16 domains Claude retrieved most in B0. These make the dose curve.</td><td class="num">30 each</td></tr>
-        <tr><th scope="row">PL:&lt;domain&gt;</th><td>A plausible domain that did not appear in B0. Two arms. A placebo for one source.</td><td class="num">30 each</td></tr>
-        <tr><th scope="row">P16</th><td>16 plausible domains that did not appear in B0. A placebo for the dose curve.</td><td class="num">30</td></tr>
+        <tr><th scope="row">B0</th><td>Nothing; web search on. The baseline.</td><td class="num">{{ n_b0 }}</td></tr>
+        <tr><th scope="row">SB</th><td>The search tool is off, so Claude answers from memory.</td><td class="num">{{ n_sb }}</td></tr>
+        <tr><th scope="row">SRC:&lt;source&gt;</th><td>One source you give us, up to 10. In the public study, one arm for each of the 5 domains Claude retrieved most in B0.</td><td class="num">{{ n_arm }} each</td></tr>
+        <tr><th scope="row">D2, D4, D8, D16</th><td>The 2, 4, 8 and 16 domains Claude retrieved most in B0. These make the dose curve.</td><td class="num">{{ n_arm }} each</td></tr>
+        <tr><th scope="row">PL:&lt;domain&gt;</th><td>A plausible domain that did not appear in B0. Two arms. A placebo for one source.</td><td class="num">{{ n_arm }} each</td></tr>
+        <tr><th scope="row">P16</th><td>16 plausible domains that did not appear in B0. A placebo for the dose curve.</td><td class="num">{{ n_arm }}</td></tr>
       </tbody>
     </table>
   </div>
@@ -59,7 +59,12 @@
 
 <section class="card">
   <h2>Quality checks</h2>
-  <p>Every report shows the search rate, the errors, the cost and two alerts: leaks above 2% in any arm, and answers cut off by the length limit above 5%.</p>
+  <p>Every report shows the search rate, the errors, the cost and up to three alerts:</p>
+  <ul>
+    <li>leaks above 2% in any arm, that is, runs that still retrieved a blocked page, named “Leak in {arm}”;</li>
+    <li>an arm in which fewer than half of the runs succeeded, so its numbers weigh little;</li>
+    <li>answers cut off by the length limit above 5% of the runs.</li>
+  </ul>
 </section>
 
 <section class="card">
@@ -74,7 +79,7 @@
 <section class="card">
   <h2>How blocking works</h2>
   <p>We block a domain by giving the search tool the domain and its <code>www.</code> variant. The tool's documentation says a domain also covers its subdomains.</p>
-  <p>A source given as a path, for example <code>g2.com/categories/crm</code>, is sent to the search tool as a path. A dedicated test is still verifying that the tool honors paths. Meanwhile, every report measures leaks for each arm, that is, runs that still retrieved a blocked page, and flags any arm above 2%. Read the leak rate of a path source before you read its effect.</p>
+  <p>A source given as a path, for example <code>g2.com/categories/crm</code>, is sent to the search tool as a path. A dedicated test is still verifying that the tool honors paths. Meanwhile, every report measures leaks for each arm, that is, runs that still retrieved a blocked page. The report shows the leak rate of the worst arm, and adds a “Leak in {arm}” alert for any arm above 2%. If a path source's arm shows that alert, read its effect with care.</p>
 </section>
 
 {% include "_disclaimers.html" %}

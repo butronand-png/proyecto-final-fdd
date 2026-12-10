@@ -18,6 +18,11 @@
 <main class="wrap">
 {% block content %}{% endblock %}
 </main>
-{% block footer %}{% endblock %}
+<footer class="site-footer">
+  <div class="wrap">
+    {% block footer %}{% endblock %}
+    <p class="affiliation muted">Not affiliated with or endorsed by Anthropic.</p>
+  </div>
+</footer>
 </body>
 </html>

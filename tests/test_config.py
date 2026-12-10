@@ -30,9 +30,10 @@ def test_failed_validation_does_not_echo_the_values():
     campos para que el valor que se vigila quede a la vista si el error lo repite.
     """
     with pytest.raises(ValidationError) as err:  # falta admin_password
-        Settings(_env_file=None, environment="prod", secret_key="x" * 21 + "TAIL-OF-KEY")
+        Settings(_env_file=None, environment="prod", secret_key="x" * 21 + "TAIL-OF-KEY",
+                 anthropic_api_key="sk-fake-TAIL-OF-API-KEY")
     assert "admin_password is required in prod" in str(err.value)
-    assert "TAIL-OF-KEY" not in str(err.value)
+    assert "TAIL-OF-KEY" not in str(err.value) and "TAIL-OF-API-KEY" not in str(err.value)
     with pytest.raises(ValidationError) as err:  # llave corta
         Settings(_env_file=None, environment="prod", secret_key="short-key")
     assert "secret_key must be at least 32 characters" in str(err.value)

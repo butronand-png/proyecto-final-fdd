@@ -7,11 +7,17 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
+import logging
+import re
+import traceback
 from contextlib import asynccontextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import Form
 
 from app.config import Settings
 from app.queue import MemoryQueue
@@ -39,10 +45,14 @@ LANDING_TEXTS = (
     CONSENT,
 )
 PAGES = ("/", "/methodology", "/privacy", "/terms")
-# Lo que ninguna página pública dice. Los dos primeros nombres se arman por partes para que no queden escritos en el repo.
+# Lo que ninguna página pública dice. El segundo nombre se arma por partes para que no quede escrito en el repo.
 FORBIDDEN = ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
 LEGAL_COMMENT = "<!-- revisar con abogado -->"
 FILL = "Please accept the privacy notice"
+IP = "192.0.2.10"  # la IP del cliente de pruebas
+OTHER_IP = "198.51.100.9"
+NOT_AFFILIATED = "Not affiliated with or endorsed by Anthropic."
+LIMIT_MESSAGE = "Too many sign-ups from your network right now. Please try again later."
 
 
 def _app(store=None, **kw):
@@ -52,14 +62,14 @@ def _app(store=None, **kw):
 
 
 @asynccontextmanager
-async def _client(app, ip: str = "198.51.100.9"):
-    transport = httpx.ASGITransport(app=app, client=(ip, 4321))
+async def _client(app, ip: str = IP, **kw):
+    transport = httpx.ASGITransport(app=app, client=(ip, 4321), **kw)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
 
 def _form(**kw) -> dict:
-    return {"email": "ana@example.com", "company": "Ana SA", "consent": "yes", "website": "", **kw}
+    return {"email": "ana@example.com", "company": "Ana SA", "consent": "yes", "leave_blank": "", **kw}
 
 
 def _ip_hash(ip: str) -> str:
@@ -91,13 +101,11 @@ async def test_landing_has_the_fixed_texts_and_the_form():
         r = await c.get("/")
     for text in LANDING_TEXTS:
         assert text in r.text, text
-    assert '<form method="post" action="/waitlist"' in r.text
+    assert '<form method="post" action="/waitlist#waitlist"' in r.text  # un 400 o un 429 abre en el formulario
+    assert '<section class="card" id="waitlist">' in r.text
     assert 'name="email"' in r.text and 'name="company"' in r.text
     assert 'type="checkbox"' in r.text and 'name="consent"' in r.text
     assert "with re-measurements at 30, 60 and 90 days" in r.text
-    # El campo trampa: oculto con CSS, sin foco ni autocompletado, y el hueco de los lectores de pantalla.
-    hp = r.text[r.text.index('name="website"') - 120:r.text.index('name="website"') + 160]
-    assert 'tabindex="-1"' in hp and 'autocomplete="off"' in hp and 'aria-hidden="true"' in r.text
     assert "up to 10 sources" in r.text.lower()
 
 
@@ -114,6 +122,82 @@ async def test_methodology_follows_the_design():
         assert needle in text, needle
     assert "fall back" not in text.lower() and "fallback" not in text.lower()  # ningún código lo hace (R58)
     assert "Claude apps" in text  # solo la API, no las apps
+
+
+class _Inputs(HTMLParser):
+    """Los <input> de una página, con sus atributos."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "input":
+            self.inputs.append(dict(attrs))
+
+
+async def test_the_honeypot_is_named_so_autofill_leaves_it_alone():
+    async with _client(_app()) as c:
+        r = await c.get("/")
+    parser = _Inputs()
+    parser.feed(r.text)
+    (trap,) = [i for i in parser.inputs if i.get("name") == "leave_blank"]
+    assert trap["tabindex"] == "-1" and trap["autocomplete"] == "off" and trap["aria-hidden"] == "true"
+    assert not trap.get("value")
+    assert '<label for="leave_blank">Leave this field empty</label>' in r.text
+    assert not [i for i in parser.inputs if i.get("name") in ("website", "url")]
+    css = (Path(__file__).resolve().parent.parent / "app/web/static/style.css").read_text()
+    assert ".hp {" in css and "-10000px" in css and f'class="hp"' in r.text  # oculto con CSS, fuera de la pantalla
+
+
+async def test_the_form_has_a_simplified_notice_under_the_consent_box_naming_the_controller():
+    async with _client(_app()) as c:
+        r = await c.get("/")
+    notice = ('André Butrón (Mexico) will use your email only to contact you about this product. '
+              'Read the <a href="/privacy">privacy notice</a>.')
+    html_ = html.unescape(r.text)
+    assert notice in html_
+    form = html_[html_.index('<form method="post"'):]
+    assert form.index(CONSENT) < form.index(notice) < form.index('<button type="submit">')  # bajo la casilla
+    assert form.index(notice) < form.index("</form>") < form.index("</section>")
+
+
+@pytest.mark.parametrize("path", (*PAGES, "/waitlist-does-not-exist"))
+async def test_every_page_says_it_is_not_affiliated_with_anthropic(path):
+    async with _client(_app()) as c:
+        r = await c.get(path)
+    assert NOT_AFFILIATED in r.text and r.text.rindex(NOT_AFFILIATED) > r.text.index("</main>")  # en el pie
+
+
+async def test_terms_say_it_is_not_affiliated_with_anthropic_in_the_body_too():
+    async with _client(_app()) as c:
+        r = await c.get("/terms")
+    assert r.text.count(NOT_AFFILIATED) == 2 and r.text.index(NOT_AFFILIATED) < r.text.index("</main>")
+
+
+@pytest.mark.parametrize(("n_b0", "n_sb", "n_arm"), ((60, 20, 30), (70, 25, 40)))
+async def test_methodology_arm_sizes_come_from_the_settings(n_b0, n_sb, n_arm):
+    async with _client(_app(n_b0=n_b0, n_sb=n_sb, n_arm=n_arm)) as c:
+        r = await c.get("/methodology")
+    text = html.unescape(r.text)
+    rows = dict(re.findall(r'<tr><th scope="row">(.*?)</th>.*?<td class="num">(.*?)</td></tr>', text))
+    assert rows["B0"] == str(n_b0) and rows["SB"] == str(n_sb)
+    for arm in ("SRC:<source>", "D2, D4, D8, D16", "PL:<domain>", "P16"):
+        assert rows[arm] == (f"{n_arm} each" if arm != "P16" else str(n_arm)), arm
+    full, study = n_b0 + n_sb + n_arm * 17, n_b0 + n_sb + n_arm * 12  # 10 fuentes o 5, más 4 dosis, 2 placebos y P16
+    assert f"With 10 sources an experiment has {full} runs." in text
+    assert f"The public study, which has no customer sources, has {study}." in text
+
+
+async def test_methodology_describes_the_three_alerts_and_the_leak_line_of_the_report():
+    async with _client(_app()) as c:
+        r = await c.get("/methodology")
+    text = " ".join(html.unescape(r.text).split())
+    assert "two alerts" not in text
+    for needle in ("three alerts", "leaks above 2% in any arm", "fewer than half", "above 5%",
+                   "worst arm", "“Leak in {arm}”"):
+        assert needle in text, needle
+    assert "check the leak rate of a path source" not in text.lower()
 
 
 @pytest.mark.parametrize("path", ("/privacy", "/terms"))
@@ -134,6 +218,33 @@ async def test_privacy_names_the_law_the_rights_and_the_data():
         assert needle in text, needle
 
 
+PRIVACY_SENTENCES = (
+    "The public pages set no cookies and use no analytics or tracking. The admin area uses one session cookie "
+    "for its operator.",
+    "We do not sell or share your data with third parties. It is stored on a server we rent from a hosting "
+    "provider, which may be outside Mexico and only stores it on our behalf.",
+    "to contact you about this product, and the hashed IP address is used only to limit repeated sign-ups",
+    "Deleted data stays in our backups for up to 7 more days.",
+    f"You can withdraw your consent at any time by writing to {CONTACT}; we then delete your entry.",
+    f"To exercise your ARCO rights, write to {CONTACT} from the email you signed up with (or include it) and say "
+    "which right you want to exercise. We reply by email within the period the LFPDPPP sets.",
+    "If you think we mishandled your data, you can complain to Mexico's data protection authority, the "
+    "Secretaría Anticorrupción y Buen Gobierno.",
+    "We will post any change to this notice on this page. Last updated: 10 December 2026.",
+)
+
+
+async def test_privacy_covers_cookies_sharing_withdrawal_arco_complaints_and_changes():
+    async with _client(_app()) as c:
+        r = await c.get("/privacy")
+    text = html.unescape(r.text)
+    text = " ".join(text.replace("</a>", "").replace(f'<a href="mailto:{CONTACT}">', "").split())
+    for sentence in PRIVACY_SENTENCES:
+        assert sentence in text, sentence
+    assert "domicile" not in text.lower() and "postal" not in text.lower()
+    assert r.text.count(LEGAL_COMMENT) == 1
+
+
 async def test_privacy_does_not_promise_the_hash_is_irreversible():
     async with _client(_app()) as c:
         r = await c.get("/privacy")
@@ -143,11 +254,13 @@ async def test_privacy_does_not_promise_the_hash_is_irreversible():
     assert "we do not store the address itself" in text
 
 
-def test_the_web_container_does_not_write_an_access_log():
-    """El aviso dice que la IP solo se guarda con hash; el log de acceso de uvicorn la escribiría en claro."""
+def test_the_web_container_logs_no_client_address():
+    """El aviso dice que la IP solo se guarda con hash: sin log de acceso ni upgrades de WebSocket (uvicorn.error)."""
     dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
     (cmd,) = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
-    assert '"uvicorn"' in cmd and '"--no-access-log"' in cmd
+    args = json.loads(cmd.removeprefix("CMD "))
+    assert args[0] == "uvicorn" and "--no-access-log" in args
+    assert args[args.index("--ws") + 1] == "none"
 
 
 async def test_terms_carry_the_notices_and_no_payments():
@@ -163,6 +276,9 @@ async def test_contact_email_missing_in_dev_is_flagged():
     async with _client(_app(contact_email="")) as c:
         r = await c.get("/privacy")
     assert r.status_code == 200 and "(contact email not configured)" in r.text
+    async with _client(_app(contact_email="")) as c:
+        r = await c.get("/terms")
+    assert "(contact email not configured)" in r.text and "mailto:" not in r.text
 
 
 # --- Lista de espera ---
@@ -174,8 +290,8 @@ async def test_waitlist_stores_the_signup(store):
     assert r.status_code == 200 and "on the list" in r.text
     (row,) = await _rows(store)
     assert (row["email"], row["company"], row["consent_text"]) == ("ana@example.com", "Ana SA", CONSENT)
-    assert row["ip_hash"] == _ip_hash("198.51.100.9") and row["consent_at"] is not None
-    assert "198.51.100.9" not in str(row)
+    assert row["ip_hash"] == _ip_hash(IP) and row["consent_at"] is not None
+    assert IP not in str(row)
 
 
 @pytest.mark.db
@@ -220,9 +336,32 @@ async def test_waitlist_rejects_a_long_company(store):
 
 
 @pytest.mark.db
+async def test_waitlist_email_length_limit_is_254_characters(store):
+    ok, too_long = "x" * 248 + "@b.com", "x" * 249 + "@b.com"
+    assert (len(ok), len(too_long)) == (254, 255)
+    async with _client(_app(store)) as c:
+        assert (await c.post("/waitlist", data=_form(email=ok))).status_code == 200
+        r = await c.post("/waitlist", data=_form(email=too_long))
+    assert r.status_code == 400 and "Please enter a valid email address." in r.text
+    assert [row["email"] for row in await _rows(store)] == [ok]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("control", ("\x00", "\x01", "\x1f", "\x7f", "\x85", "\t", "\n"))
+async def test_waitlist_rejects_control_characters(store, control):
+    async with _client(_app(store)) as c:
+        bad_email = await c.post("/waitlist", data=_form(email=f"ana{control}@example.com"))
+        bad_company = await c.post("/waitlist", data=_form(company=f"Ana{control}SA"))
+    assert bad_email.status_code == 400 and "Please enter a valid email address." in bad_email.text
+    assert bad_company.status_code == 400 and "Please enter a valid company name." in bad_company.text
+    assert "\x00" not in bad_email.text and "\x00" not in bad_company.text
+    assert await _rows(store) == []
+
+
+@pytest.mark.db
 async def test_waitlist_honeypot_answers_200_and_saves_nothing(store):
     async with _client(_app(store)) as c:
-        trap = await c.post("/waitlist", data=_form(website="http://spam.example"))
+        trap = await c.post("/waitlist", data=_form(leave_blank="http://spam.example"))
         real = await c.post("/waitlist", data=_form(email="real@example.com"))
     assert trap.status_code == 200 and trap.text == real.text
     assert [r["email"] for r in await _rows(store)] == ["real@example.com"]
@@ -231,34 +370,39 @@ async def test_waitlist_honeypot_answers_200_and_saves_nothing(store):
 @pytest.mark.db
 async def test_waitlist_honeypot_wins_over_the_other_checks(store):
     async with _client(_app(store)) as c:
-        r = await c.post("/waitlist", data=_form(website="x", consent="", email="nope"))
+        r = await c.post("/waitlist", data=_form(leave_blank="x", consent="", email="nope"))
     assert r.status_code == 200 and await _rows(store) == []
 
 
 @pytest.mark.db
-async def test_waitlist_sixth_post_from_one_ip_is_429(store):
-    async with _client(_app(store)) as c:
-        for i in range(5):
+async def test_waitlist_21st_post_from_one_ip_is_429_and_keeps_what_was_typed(store):
+    app = _app(store)
+    async with _client(app) as c:
+        for i in range(20):
             r = await c.post("/waitlist", data=_form(email=f"u{i}@example.com"))
             assert r.status_code == 200
-        r = await c.post("/waitlist", data=_form(email="u6@example.com"))
-        assert r.status_code == 429 and r.headers["Retry-After"] == "3600" and "Too many attempts" in r.text
-        assert len(await _rows(store)) == 5
-    async with _client(_app(store)) as other:  # otro contador: es otra app, y otra IP
-        r = await other.post("/waitlist", data=_form(email="u7@example.com"))
+        r = await c.post("/waitlist", data=_form(email="u21@example.com", company="<i>Late</i> & Co"))
+        assert r.status_code == 429 and r.headers["Retry-After"] == "3600"
+        assert LIMIT_MESSAGE in r.text and "Join the waitlist" in r.text  # la landing, con el formulario
+        assert 'value="u21@example.com"' in r.text and "&lt;i&gt;Late&lt;/i&gt; &amp; Co" in r.text
+        assert "<i>Late</i>" not in r.text and "checked" not in r.text.split('name="consent"')[1].split(">")[0]
+        assert len(await _rows(store)) == 20
+    async with _client(app, ip=OTHER_IP) as other:  # otra IP, otro contador, la misma app
+        r = await other.post("/waitlist", data=_form(email="u22@example.com"))
         assert r.status_code == 200
+    assert len(await _rows(store)) == 21
 
 
 @pytest.mark.db
 async def test_waitlist_limit_counts_every_post_and_is_per_ip(store):
     app = _app(store)
     async with _client(app) as c:
-        for _ in range(5):  # los intentos fallidos también cuentan
+        for _ in range(20):  # los intentos fallidos también cuentan
             assert (await c.post("/waitlist", data=_form(consent=""))).status_code == 400
         assert (await c.post("/waitlist", data=_form())).status_code == 429
-    async with _client(app, ip="203.0.113.7") as other:
+    async with _client(app, ip=OTHER_IP) as other:
         assert (await other.post("/waitlist", data=_form())).status_code == 200
-    assert [r["ip_hash"] for r in await _rows(store)] == [_ip_hash("203.0.113.7")]
+    assert [r["ip_hash"] for r in await _rows(store)] == [_ip_hash(OTHER_IP)]
 
 
 @pytest.mark.db
@@ -270,18 +414,74 @@ async def test_waitlist_duplicate_email_answers_the_same_page(store):
     assert len(await _rows(store)) == 1
 
 
-async def test_waitlist_needs_no_session_or_csrf():
-    """Es un formulario público: sin cookie ni token (R54). Con el límite agotado ni siquiera toca la base."""
+@pytest.mark.db
+async def test_waitlist_lowercases_the_email_before_checking_and_storing(store):
+    async with _client(_app(store)) as c:
+        first = await c.post("/waitlist", data=_form(email="Ana.Perez@Example.COM"))
+        again = await c.post("/waitlist", data=_form(email="ANA.PEREZ@example.com"))
+        shouting = await c.post("/waitlist", data=_form(email="X" * 248 + "@B.COM"))
+    assert first.status_code == again.status_code == shouting.status_code == 200 and first.text == again.text
+    assert [r["email"] for r in await _rows(store)] == ["ana.perez@example.com", "x" * 248 + "@b.com"]
+
+
+@pytest.mark.db
+async def test_waitlist_checks_the_origin_against_the_host(store):
+    async with _client(_app(store)) as c:
+        same = await c.post("/waitlist", data=_form(email="a@example.com"), headers={"Origin": "http://test"})
+        none = await c.post("/waitlist", data=_form(email="b@example.com"))  # sin Origin (un cliente sin navegador)
+        cross = await c.post("/waitlist", data=_form(email="c@example.com"), headers={"Origin": "https://evil.example"})
+        port = await c.post("/waitlist", data=_form(email="d@example.com"), headers={"Origin": "http://test:8000"})
+        null = await c.post("/waitlist", data=_form(email="e@example.com"), headers={"Origin": "null"})
+        with_port = await c.post("/waitlist", data=_form(email="f@example.com"),
+                                 headers={"Origin": "http://test:8000", "Host": "test:8000"})
+    assert same.status_code == none.status_code == with_port.status_code == 200
+    assert cross.status_code == port.status_code == null.status_code == 403
+    assert "Error 403" in cross.text and "noindex" in cross.text and "evil.example" not in cross.text
+    assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com"]
+
+
+async def test_a_cross_site_post_does_not_use_up_the_visitors_attempts():
     app = _app()
     async with _client(app) as c:
-        r = await c.post("/waitlist", data=_form(website="x"))  # el campo trampa responde sin abrir la base
+        for _ in range(25):
+            assert (await c.post("/waitlist", data=_form(), headers={"Origin": "https://evil.example"})
+                    ).status_code == 403
+        assert (await c.post("/waitlist", data=_form(leave_blank="x"))).status_code == 200
+
+
+async def test_waitlist_needs_no_session_or_csrf():
+    """Es un formulario público: sin cookie ni token (R54). El campo trampa responde sin abrir la base."""
+    app = _app()
+    async with _client(app) as c:
+        r = await c.post("/waitlist", data=_form(leave_blank="x"))
     assert r.status_code == 200 and "csrf" not in r.text.lower()
     assert "set-cookie" not in r.headers
 
 
-async def test_thank_you_page_is_clean():
+async def test_thank_you_page_is_clean_and_not_indexed():
     async with _client(_app()) as c:
-        r = await c.post("/waitlist", data=_form(website="x"))
+        r = await c.post("/waitlist", data=_form(leave_blank="x"))
     low = r.text.lower()
     assert not [w for w in FORBIDDEN if w in low]
     assert "<title>" in low and "Acme" in r.text.split("</title>")[0]
+    assert '<meta name="robots" content="noindex">' in r.text
+
+
+async def test_any_other_exception_gets_the_html_error_page_and_a_log_without_the_form(caplog):
+    app = _app()
+
+    @app.post("/boom")
+    async def boom(secret: str = Form("")) -> None:
+        raise RuntimeError("database exploded: password=hunter2")
+
+    async with _client(app, raise_app_exceptions=False) as c:
+        with caplog.at_level(logging.ERROR):
+            r = await c.post("/boom", data={"secret": "ana@example.com"})
+    assert r.status_code == 500 and r.headers["content-type"].startswith("text/html")
+    assert "Error 500" in r.text and "Something went wrong." in r.text
+    assert '<meta name="robots" content="noindex">' in r.text and NOT_AFFILIATED in r.text
+    assert "hunter2" not in r.text and "RuntimeError" not in r.text and "Traceback" not in r.text
+    logged = "\n".join(f"{rec.getMessage()}\n{rec.exc_text or ''}" + "".join(
+        traceback.format_exception(*rec.exc_info) if rec.exc_info else []) for rec in caplog.records)
+    assert "RuntimeError" in logged and "/boom" in logged and "hunter2" in logged  # el traceback sí
+    assert "ana@example.com" not in logged  # lo que mandó la persona, no
