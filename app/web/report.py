@@ -179,10 +179,13 @@ def freq_vs_cause(fvc: dict, subject: str | None = None) -> str:
 def _brand_names(exp: dict, report: dict, study: bool) -> tuple[dict[str, str], set[str]]:
     """El nombre a mostrar de cada marca del reporte, que vienen normalizadas ("hubspot"), y cuáles son competidores.
 
-    Los competidores van como los escribió el usuario (lo que va antes de la barra), reconocidos con la misma regla
-    que `app.report._brands`. La marca del cliente va como la escribió y gana sobre un competidor con el mismo nombre.
-    En modo estudio la marca del experimento es el nombre normalizado que guardó el pipeline, así que un competidor
-    escrito gana sobre ella (R64). El líder que no es competidor conserva su nombre del reporte.
+    Un nombre escrito gana (R64): los competidores van como los escribió el usuario (lo que va antes de la barra),
+    reconocidos con la misma regla que `app.report._brands`, y la marca del cliente va como la escribió y gana sobre
+    un competidor con el mismo nombre. En un estudio la marca del experimento es el nombre normalizado que guardó el
+    pipeline: no la escribió nadie, así que no cuenta como escrita, y un competidor escrito gana sobre ella.
+
+    Las marcas sin nombre escrito usan el `display` de su fila, la forma que más escribió Claude en B0 (R65). Un
+    reporte guardado sin `display` (viejo o importado) muestra el nombre normalizado.
     """
     aliases = AliasMap.for_experiment(exp["brand"], exp["brand_aliases"] or [], exp["competitors"] or [])
     names: dict[str, str] = {}
@@ -190,11 +193,13 @@ def _brand_names(exp: dict, report: dict, study: bool) -> tuple[dict[str, str], 
         typed = entry.split("|")[0].strip()
         names.setdefault(aliases.canonical(typed), typed)
     competitors = set(names)
-    if exp["brand"]:
-        if study:
-            names.setdefault(report["brand"], exp["brand"])
-        else:
-            names[report["brand"]] = exp["brand"]
+    if exp["brand"] and not study:
+        names[report["brand"]] = exp["brand"]
+    elif exp["brand"] and exp["brand"] != report["brand"]:
+        # El límite aceptado de `is_study`: una marca escrita, sin fuentes, que resultó ser el líder. Lo escrito gana.
+        names.setdefault(report["brand"], exp["brand"])
+    for b in report["brands"]:
+        names.setdefault(b["brand"], b.get("display") or b["brand"])
     return names, competitors
 
 

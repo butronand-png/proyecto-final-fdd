@@ -411,6 +411,14 @@ class Store:
             """SELECT id, public_token, query, brand, finished_at FROM experiment
                WHERE status = 'done' AND is_public ORDER BY finished_at DESC""")
 
+    async def public_reports(self) -> list[dict]:
+        """Los experimentos listados en el estudio (`/study`), con su reporte: terminados, públicos y con reporte, del
+        más reciente al más viejo; uno importado sin fecha de fin va al final."""
+        return await self._fetchall(
+            """SELECT public_token, query, brand, finished_at, report FROM experiment
+               WHERE status = 'done' AND is_public AND report IS NOT NULL
+               ORDER BY finished_at DESC NULLS LAST, id DESC""")
+
     # --- Lista de espera ---
 
     async def add_waitlist(self, *, email: str, company: str | None, consent_text: str, ip_hash: str | None) -> bool:

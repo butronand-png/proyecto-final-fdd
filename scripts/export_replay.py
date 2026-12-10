@@ -28,7 +28,7 @@ from app.pricing import Usage
 from app.store import Store
 
 
-def _write_atomically(files: dict[Path, str]) -> None:
+def write_atomically(files: dict[Path, str]) -> None:
     """Escribe cada archivo en un temporal de su directorio y, si todos se escribieron, los renombra."""
     pending: list[tuple[str, Path]] = []
     try:
@@ -73,8 +73,8 @@ async def export_replay(store: Store, exp_id: int, out: Path) -> int:
     demo["arms"] = [{**dataclasses.asdict(a), "blocked": list(a.blocked)} for a in await store.arm_specs(exp_id)]
     demo["notes"] = exp["notes"]
     out.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomically({out: "".join(lines),
-                       out.with_name("demo.json"): json.dumps(demo, ensure_ascii=False, indent=2) + "\n"})
+    write_atomically({out: "".join(lines),
+                      out.with_name("demo.json"): json.dumps(demo, ensure_ascii=False, indent=2) + "\n"})
     return len(runs)
 
 

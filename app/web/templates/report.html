@@ -6,10 +6,9 @@
 <script src="/static/vendor/chart.umd.min.js" defer></script>
 <script src="/static/report.js" defer></script>
 {% endif %}{% endblock %}
+{% from "_macros.html" import domain %}
 {% block content %}
 {% macro rate(r) %}{% if r.n %}{{ r.rate|pct }} <span class="ci">{{ r.lo|pct_interval(r.hi) }}</span>{% else %}no data{% endif %}{% endmacro %}
-{# Un dominio que solo se parte después de sus puntos ("softwareadvice.<wbr>com"): en un teléfono no ensancha la tabla. #}
-{% macro domain(name) %}{% for part in name.split(".") %}{% if not loop.first %}.<wbr>{% endif %}{{ part }}{% endfor %}{% endmacro %}
 <h1>{{ exp.query }}</h1>
 {% if not report %}
 <section class="card">

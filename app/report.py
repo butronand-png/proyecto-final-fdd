@@ -90,13 +90,28 @@ def leader_brand(b0_ok_runs: list[dict], aliases: AliasMap) -> str | None:
     return min(counts, key=lambda b: (-counts[b], b))
 
 
+def _display_names(b0_ok: list[dict], aliases: AliasMap) -> dict[str, str]:
+    """El nombre a mostrar de cada marca (R65): la forma `raw` (sin espacios a los lados) que Claude escribió más
+    veces en las corridas ok de B0, con cualquier etiqueta, reconocida con los alias como en `_count`. Los empates van
+    por orden alfabético. Una marca sin forma `raw` no aparece: se muestra con su nombre normalizado."""
+    forms: dict[str, dict[str, int]] = {}
+    for r in b0_ok:
+        for item in r.get("brands") or []:
+            raw = item.get("raw")
+            if isinstance(raw, str) and raw.strip():
+                counts = forms.setdefault(aliases.canonical(item["brand"]), {})
+                counts[raw.strip()] = counts.get(raw.strip(), 0) + 1
+    return {brand: min(counts, key=lambda form: (-counts[form], form)) for brand, counts in forms.items()}
+
+
 def _brands(competitors: list[str], target: str, leader: str | None, b0_ok: list[dict], sb_ok: list[dict],
             aliases: AliasMap) -> list[dict]:
     names = [target, *(aliases.canonical(c.split("|")[0].strip()) for c in competitors)]
     if leader:
         names.append(leader)
     names = [n for n in dict.fromkeys(names) if n]
-    rows = [{"brand": n, "is_client": n == target, "is_leader": n == leader,
+    display = _display_names(b0_ok, aliases)
+    rows = [{"brand": n, "display": display.get(n, n), "is_client": n == target, "is_leader": n == leader,
              "b0": _rate(*_count(b0_ok, n, aliases)), "sb": _rate(*_count(sb_ok, n, aliases))} for n in names]
     return sorted(rows, key=lambda x: (-x["b0"]["rate"], x["brand"]))
 

@@ -37,6 +37,19 @@ def scenario():
     return rs
 
 
+def with_raws(runs, brand, raws):
+    """Escribe en las menciones de `brand` de las corridas de B0 su `raw` (cómo lo escribió Claude), una forma por
+    corrida y en orden; las menciones que sobran se quedan sin `raw`."""
+    forms = iter(raws)
+    for x in runs:
+        if x["code"] != "B0":
+            continue
+        for item in x["brands"] or []:
+            if item["brand"] == brand and (raw := next(forms, None)) is not None:
+                item["raw"] = raw
+    return runs
+
+
 EXP = {"query": "best crm for agencies?", "brand": "monday", "competitors": ["HubSpot"],
        "sources": ["g2.com", "capterra.com", "reddit.com", "nobody.example"], "notes": [],
        "model": "claude-haiku-5-5", "tool_version": "web_search_20260318",
@@ -207,6 +220,51 @@ def test_alert_for_arm_with_fewer_than_half_ok_runs():
     alerts = build_report(exp, rs, aliases=AL)["quality"]["alerts"]
     assert "Only 1 of 4 runs succeeded in SRC:ghost.example" in alerts
     assert not any("half.example" in a for a in alerts)
+
+
+# --- nombres a mostrar (R65) ---
+
+def _displays(rs, exp=EXP, aliases=AL):
+    return {b["brand"]: b["display"] for b in build_report(exp, rs, aliases=aliases)["brands"]}
+
+
+def test_display_is_the_raw_form_claude_wrote_most_often_in_the_baseline():
+    # "HubSpot" dos veces y "HubSpot CRM" una: la tabla del estudio y la página dicen "HubSpot".
+    rs = with_raws(scenario(), "hubspot", ["HubSpot", "HubSpot CRM", " HubSpot "])
+    assert _displays(rs) == {"hubspot": "HubSpot", "monday": "monday"}  # monday no trae raw: su nombre normalizado
+
+
+def test_display_ties_go_to_the_alphabetically_first_form():
+    rs = with_raws(scenario(), "hubspot", ["HubSpot CRM", "HubSpot"])  # 1 y 1; la primera en aparecer no gana
+    assert _displays(rs)["hubspot"] == "HubSpot"
+
+
+def test_display_counts_only_the_ok_baseline_runs_with_the_alias_matching_of_the_rates():
+    rs = with_raws(scenario(), "hubspot", ["HubSpot"])
+    for x in rs:
+        if x["code"] == "SB":  # sin búsqueda no cuenta, aunque lo escriba 18 veces
+            x["brands"] = [{**b, "raw": "HUBSPOT"} for b in x["brands"]]
+    failed = next(x for x in rs if x["code"] == "B0" and x["idx"] == 5)
+    failed["status"] = "error"
+    failed["brands"] = [{"brand": "hubspot", "raw": "Hub Spot Inc", "label": "recommended", "rank": 1}]
+    for x in rs:  # "Hub" es un alias escrito de HubSpot: dos menciones en B0, de cualquier etiqueta
+        if x["code"] == "B0" and x["idx"] in (1, 2):
+            x["brands"].append({"brand": "hub", "raw": "Hub", "label": "not_recommended", "rank": 9})
+    aliases = AliasMap.for_experiment("monday", [], ["HubSpot|Hub"])
+    assert _displays(rs, {**EXP, "competitors": ["HubSpot|Hub"]}, aliases)["hubspot"] == "Hub"
+
+
+def test_display_adds_one_key_and_keeps_the_rows_and_their_order():
+    before = build_report(EXP, scenario(), aliases=AL)["brands"]
+    after = build_report(EXP, with_raws(scenario(), "hubspot", ["HubSpot"]), aliases=AL)["brands"]
+    assert [b["brand"] for b in after] == [b["brand"] for b in before] == ["hubspot", "monday"]
+    assert [{k: v for k, v in b.items() if k != "display"} for b in after] == [
+        {k: v for k, v in b.items() if k != "display"} for b in before]
+    assert set(after[0]) == {"brand", "display", "is_client", "is_leader", "b0", "sb"}
+    # Una marca escrita que Claude nunca nombró en B0 conserva su nombre normalizado.
+    rs = scenario()
+    assert _displays(rs, {**EXP, "competitors": ["Pipedrive"]}, AliasMap.for_experiment("monday", [], ["Pipedrive"]))[
+        "pipedrive"] == "pipedrive"
 
 
 # --- CSV de corridas ---

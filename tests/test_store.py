@@ -104,6 +104,29 @@ async def test_set_status_finished_and_public_listing(store, exp):
     await store.set_public(exp, False)
     assert await store.public_experiments() == []          # done pero no público
 
+async def test_public_reports_lists_done_public_experiments_with_their_report_newest_first(store):
+    async def make(query, *, status="done", public=True, report=True, day=13):
+        eid, _ = await store.create_experiment(query=query, brand=None, brand_aliases=None, competitors=None,
+            sources=None, engine_mode="replay", model="m", tool_version="t", est_cost_usd=6.94)
+        if report:
+            await store.save_report(eid, {"query": query, "sources": []})
+        await store.set_public(eid, public)
+        await store.set_status(eid, status)
+        await store._execute("UPDATE experiment SET finished_at = %s WHERE id = %s",
+                             (datetime(2026, 12, day, tzinfo=timezone.utc), eid))
+        return eid
+    await make("old", day=13)
+    await make("new", day=15)
+    await make("imported without date", day=14)
+    await store._execute("UPDATE experiment SET finished_at = NULL WHERE query = 'imported without date'")
+    await make("running", status="running", day=16)
+    await make("private", public=False, day=16)
+    await make("done without report", report=False, day=16)
+    rows = await store.public_reports()
+    assert [r["query"] for r in rows] == ["new", "old", "imported without date"]  # sin fecha, al final
+    assert set(rows[0]) == {"public_token", "query", "brand", "finished_at", "report"}
+    assert rows[0]["report"] == {"query": "new", "sources": []}
+
 async def test_runs_shape_and_floats(store, exp):
     await store.ensure_arms(exp, baseline_arms(1, 1))
     await store.finish_run(f"{exp}|B0|0", _result(), [{"brand": "x"}], 0.0)

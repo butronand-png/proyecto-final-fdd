@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from arq import create_pool
 from arq.connections import RedisSettings
@@ -35,17 +37,30 @@ async def launch(*, store: Store, queue, settings: Settings, inputs: ExperimentI
     return exp_id, f"{base_url.rstrip('/')}/r/{token}", recorded
 
 
-async def _launch_main(settings: Settings, inputs: ExperimentInputs, base_url: str) -> tuple[int, str, bool]:
+@asynccontextmanager
+async def open_store(settings: Settings) -> AsyncIterator[Store]:
+    """El Store de `DATABASE_URL` con el esquema aplicado; lo cierra al salir. También lo usa `scripts.create_study`."""
     store = await Store.open(settings.database_url)
     try:
         await store.apply_schema()
-        queue = await create_pool(RedisSettings.from_dsn(settings.redis_url))
-        try:
-            return await launch(store=store, queue=queue, settings=settings, inputs=inputs, base_url=base_url)
-        finally:
-            await queue.aclose()
+        yield store
     finally:
         await store.close()
+
+
+@asynccontextmanager
+async def open_arq_pool(settings: Settings) -> AsyncIterator:
+    """El pool de arq en `REDIS_URL`, la cola del worker; lo cierra al salir. También lo usa `scripts.create_study`."""
+    pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    try:
+        yield pool
+    finally:
+        await pool.aclose()
+
+
+async def _launch_main(settings: Settings, inputs: ExperimentInputs, base_url: str) -> tuple[int, str, bool]:
+    async with open_store(settings) as store, open_arq_pool(settings) as queue:
+        return await launch(store=store, queue=queue, settings=settings, inputs=inputs, base_url=base_url)
 
 
 def main(argv: list[str] | None = None) -> int:

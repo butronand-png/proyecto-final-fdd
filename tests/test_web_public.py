@@ -95,7 +95,7 @@ async def test_public_pages_are_clean_and_titled(path):
     assert "<title>" in low and "Acme" in r.text.split("</title>")[0]
     assert '<a class="site-name" href="/">Acme</a>' in r.text
     assert 'href="/methodology"' in r.text and 'href="/privacy"' in r.text and 'href="/terms"' in r.text
-    assert "/study" not in r.text  # el estudio llega con la Task 16
+    assert '<a href="/study">CRM study</a>' in r.text  # el estudio, desde toda página pública (la landing incluida)
 
 
 async def test_landing_has_the_fixed_texts_and_the_form():

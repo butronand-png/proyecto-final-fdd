@@ -16,13 +16,14 @@ NO_DATA = "no data"  # una diferencia sin corridas ok en su brazo (R30)
 STUDY_LABELS = {LABEL_MOVES: "Moves the leader's rate"}
 
 
-def _whole_points(x: float) -> int:
+def whole_points(x: float) -> int:
     """Puntos porcentuales enteros con el redondeo de `pct` sobre el valor absoluto (la mitad se aleja del cero)."""
     n = math.floor(abs(x) * 100 + 0.5 + EPS)
     return -n if x < 0 else n
 
 
-def _signed(n: int) -> str:
+def signed(n: int) -> str:
+    """Un entero con su signo: "+5", "−5" (el signo menos tipográfico) o "0"."""
     if n > 0:
         return f"+{n}"
     return f"{MINUS}{-n}" if n < 0 else "0"
@@ -32,15 +33,15 @@ def pts(x: float | None) -> str:
     """Una diferencia en puntos: "−70 pts", "+12 pts", "+1 pt", "0 pts"; "no data" si no hay."""
     if x is None:
         return NO_DATA
-    n = _whole_points(x)
-    return f"{_signed(n)} {'pt' if abs(n) == 1 else 'pts'}"
+    n = whole_points(x)
+    return f"{signed(n)} {'pt' if abs(n) == 1 else 'pts'}"
 
 
 def pts_interval(lo: float | None, hi: float | None) -> str:
     """El intervalo de una diferencia: "[−83, −55] pts"; "no data" si no hay."""
     if lo is None or hi is None:
         return NO_DATA
-    return f"[{_signed(_whole_points(lo))}, {_signed(_whole_points(hi))}] pts"
+    return f"[{signed(whole_points(lo))}, {signed(whole_points(hi))}] pts"
 
 
 def pct_interval(lo: float, hi: float) -> str:

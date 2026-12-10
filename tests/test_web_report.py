@@ -24,7 +24,7 @@ from app.report import build_report
 from app.web.main import WEB_DIR, create_app
 from app.web.report import freq_vs_cause, is_study
 from app.web.security import MemoryHits
-from tests.test_report import EXP, run, scenario
+from tests.test_report import EXP, run, scenario, with_raws
 
 PW = "report page test password"
 NOTICES = (
@@ -459,6 +459,54 @@ async def test_a_client_that_leads_is_labeled_you_and_leader(store, tmp_path):
     assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("Monday (you, leader)", "client")]
     assert "Domains blocked Monday (you, leader)" in _rows(page)
     assert "Monday (you, leader): trend p < 0.001, q < 0.001" in _text(page)
+
+
+@pytest.mark.db
+async def test_a_study_names_its_brand_as_claude_wrote_it(store, tmp_path):
+    # R65: un estudio no escribe marca ni competidores, y el pipeline guarda "hubspot". La página usa la forma que más
+    # escribió Claude en las corridas ok de B0: "HubSpot" (2) y no "HubSpot CRM" (1).
+    runs = with_raws(scenario(), "hubspot", ["HubSpot", "HubSpot CRM", "HubSpot"])
+    _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []}, runs)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    text = _visible(page)
+    assert "Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline." in text
+    assert "HubSpot's recommendation rate fell from 95% to 0% when capterra.com was blocked." in text
+    assert "HubSpot Leader 95% [83%, 99%] 90% [70%, 97%]" in _rows(page)
+    assert [s["label"] for s in _dose(page)["series"]] == ["HubSpot (leader)"]
+    assert "hubspot" not in text and "HubSpot CRM" not in text
+
+
+@pytest.mark.db
+async def test_typed_names_win_over_the_display_and_an_untyped_leader_uses_it(store, tmp_path):
+    runs = with_raws(with_raws(scenario(), "hubspot", ["HubSpot CRM"] * 3), "monday", ["monday.com"] * 3)
+    _, token = await _done(store, {**EXP, "brand": "Monday", "competitors": []}, runs)
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "HubSpot CRM Leader 95% [83%, 99%] 90% [70%, 97%]" in rows  # nadie escribió al líder
+    assert "Monday You 83% [68%, 91%] 10% [3%, 30%]" in rows  # la marca escrita gana
+    _, token = await _done(store, {**EXP, "brand": "Monday", "competitors": ["Hubspot"]}, runs)
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "Hubspot Competitor · Leader 95% [83%, 99%] 90% [70%, 97%]" in rows  # el competidor escrito gana
+    # El límite aceptado de la Task 14: una marca escrita, sin fuentes, que es el líder, se lee como estudio; su
+    # nombre escrito difiere del normalizado que guardaría el pipeline, así que gana.
+    _, token = await _done(store, {**EXP, "brand": "HubSpot", "sources": [], "competitors": []}, runs)
+    text = _visible((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline." in text
+    assert "HubSpot CRM" not in text
+
+
+@pytest.mark.db
+async def test_a_report_saved_without_display_shows_the_normalized_name(store, tmp_path):
+    # Un reporte viejo o importado no trae `display`: la página muestra el nombre normalizado.
+    exp = {**EXP, "brand": "hubspot", "sources": [], "competitors": []}
+    report = build_report(exp, with_raws(scenario(), "hubspot", ["HubSpot"]),
+                          aliases=AliasMap.for_experiment("hubspot", [], []))
+    for b in report["brands"]:
+        del b["display"]
+    _, token = await _experiment(store, exp, report=report)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    text = _visible(page)
+    assert "Study mode: the analyzed brand is hubspot, the brand Claude recommended most in the baseline." in text
+    assert "hubspot Leader 95% [83%, 99%] 90% [70%, 97%]" in _rows(page)
 
 
 def test_is_study_only_when_the_analyzed_brand_is_the_leader_without_sources():

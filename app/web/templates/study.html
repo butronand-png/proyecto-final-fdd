@@ -1,0 +1,80 @@
+{% extends "public.html" %}
+{% from "_macros.html" import domain %}
+{% block title %}CRM study · {{ product_name }}{% endblock %}
+{% block head %}{% if histogram %}
+<script src="/static/vendor/chart.umd.min.js" defer></script>
+<script src="/static/study.js" defer></script>
+{% endif %}{% endblock %}
+{% block content %}
+<h1>CRM study</h1>
+{% if not rows %}
+<section class="card">
+  <p>No study published yet.</p>
+  <p class="hint"><a href="/methodology">Read the methodology</a> to see how each question will be measured.</p>
+</section>
+{% else %}
+<p class="report-meta">Claude Haiku 5.5 via API · {{ n_queries }} question{{ "" if n_queries == 1 else "s" }} · {{ dates }}</p>
+<p>Claude answered each question many times with web search. The analyzed brand is the one Claude recommended most in those baseline runs, the leader. The 5 domains Claude retrieved most were then blocked one at a time, and the leader's recommendation rate was compared with the baseline.</p>
+
+<section class="card headline-card">
+  {% for sentence in summary %}
+  <p{% if loop.first %} class="headline"{% endif %}>{{ sentence }}</p>
+  {% endfor %}
+</section>
+
+<section class="card">
+  <h2>Questions</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Question</th><th scope="col">Source with the largest effect</th><th scope="col">Effect</th></tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <th scope="row"><a href="/r/{{ row.public_token }}">{{ row.query }}</a> <span class="sub">Leader: {{ row.brand_display }}</span>
+            <span class="sub">Most retrieved: {% if row.top_by_frequency %}{{ domain(row.top_by_frequency) }}{% else %}no data{% endif %}</span>
+            <span class="sub">Spearman: {{ row.spearman|rho }}</span></th>
+          <td>{% if row.top_by_effect %}{{ domain(row.top_by_effect) }} <span class="sub">{% if row.top_by_effect_freq_rank %}Retrieved in baseline: #{{ row.top_by_effect_freq_rank }}{% else %}not retrieved in baseline{% endif %}</span>
+            <span class="verdict verdict-{{ label_classes.get(row.top_by_effect_label, 'none') }}">{{ row.top_by_effect_label|verdict(true) }}</span>{% else %}no data{% endif %}</td>
+          <td class="num">{{ row.max_effect|pts }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">Most retrieved: the domain Claude retrieved in the most baseline runs. Source with the largest effect: the tested source whose blocking changed the leader's recommendation rate the most, with its rank by retrieval and its effect in percentage points. Spearman: the correlation between how often Claude retrieved each tested source in the baseline and the size of its effect. Each question links to its full report.</p>
+</section>
+
+{% if histogram %}{% set real, placebo = histogram.series %}
+<section class="card">
+  <h2>Effects of tested sources and placebos</h2>
+  <p class="hint">How much blocking each domain changed the leader's recommendation rate, in 10-point bins. Each group adds up to 100%, so groups of different sizes can be compared.</p>
+  <div class="chart" id="study-chart-box" hidden><canvas id="study-chart" role="img" aria-label="Share of the effects of tested sources and of placebos in each 10-point bin. The table below has the same numbers."></canvas></div>
+  <script type="application/json" id="study-data">{{ histogram|tojson }}</script>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Effect</th><th scope="col">{{ real.label }}</th><th scope="col">{{ placebo.label }}</th></tr>
+      </thead>
+      <tbody>
+        {% for b in histogram.bins %}{% set i = loop.index0 %}
+        <tr><th scope="row">{{ b.range }} pts</th>{% for s in histogram.series %}<td class="num">{{ s.counts[i] }} <span class="muted">({{ s.shares[i]|pct }})</span></td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr><th scope="row">Total</th>{% for s in histogram.series %}<td class="num">{{ s.n }}</td>{% endfor %}</tr>
+      </tfoot>
+    </table>
+  </div>
+  <p class="hint">Placebo arms block domains Claude did not retrieve for the question, so their effects show the normal run-to-run variation.</p>
+</section>
+{% endif %}
+
+<section class="card">
+  <p><a href="/methodology">Read the methodology</a> for how the runs, effects and labels are computed.</p>
+</section>
+
+{% include "_disclaimers.html" %}
+{% endif %}
+{% endblock %}
