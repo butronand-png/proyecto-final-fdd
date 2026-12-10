@@ -59,11 +59,11 @@
 
 <section class="card">
   <h2>Quality checks</h2>
-  <p>Every report shows the search rate, the errors, the cost and up to three alerts:</p>
+  <p>Every report shows the search rate, the errors, the cost and these alerts:</p>
   <ul>
-    <li>leaks above 2% in any arm, that is, runs that still retrieved a blocked page, named “Leak in {arm}”;</li>
-    <li>an arm in which fewer than half of the runs succeeded, so its numbers weigh little;</li>
-    <li>answers cut off by the length limit above 5% of the runs.</li>
+    <li>a “Leak in {arm}” alert for each arm in which more than 2% of the runs still retrieved a blocked page;</li>
+    <li>an alert for each arm in which fewer than half of the runs succeeded;</li>
+    <li>an alert when more than 5% of the answers were cut off by the length limit.</li>
   </ul>
 </section>
 

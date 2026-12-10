@@ -21,6 +21,7 @@ from fastapi import Form
 
 from app.config import Settings
 from app.queue import MemoryQueue
+from app.report import LEAK_ALERT, TRUNCATED_ALERT
 from app.web.main import create_app
 from app.web.security import MemoryHits
 
@@ -53,6 +54,7 @@ IP = "192.0.2.10"  # la IP del cliente de pruebas
 OTHER_IP = "198.51.100.9"
 NOT_AFFILIATED = "Not affiliated with or endorsed by Anthropic."
 LIMIT_MESSAGE = "Too many sign-ups from your network right now. Please try again later."
+ORIGIN_MESSAGE = "Please use the sign-up form on this site."
 
 
 def _app(store=None, **kw):
@@ -190,13 +192,20 @@ async def test_methodology_arm_sizes_come_from_the_settings(n_b0, n_sb, n_arm):
     assert f"With {n_arm} runs per arm" in text  # la sección de límites tampoco fija el tamaño
 
 
-async def test_methodology_describes_the_three_alerts_and_the_leak_line_of_the_report():
+async def test_methodology_describes_the_three_kinds_of_alerts_and_the_leak_line_of_the_report():
+    """app/report.py da una alerta de fuga por cada brazo arriba del 2 %, una por cada brazo con menos de la mitad de
+    corridas buenas y una sola por respuestas cortadas: un reporte puede traer más de tres, así que la página
+    describe las clases de alerta, no cuántas hay."""
     async with _client(_app()) as c:
         r = await c.get("/methodology")
     text = " ".join(html.unescape(r.text).split())
-    assert "two alerts" not in text
-    for needle in ("three alerts", "leaks above 2% in any arm", "fewer than half", "above 5%",
-                   "worst arm", "“Leak in {arm}”"):
+    assert "two alerts" not in text and "three alerts" not in text
+    for needle in ("Every report shows the search rate, the errors, the cost and these alerts:",
+                   f"a “Leak in {{arm}}” alert for each arm in which more than {LEAK_ALERT:.0%} of the runs still "
+                   "retrieved a blocked page;",
+                   "an alert for each arm in which fewer than half of the runs succeeded;",  # 2 * ok < corridas
+                   f"an alert when more than {TRUNCATED_ALERT:.0%} of the answers were cut off by the length limit.",
+                   "worst arm", "adds a “Leak in {arm}” alert for any arm above 2%"):
         assert needle in text, needle
     assert "check the leak rate of a path source" not in text.lower()
 
@@ -436,10 +445,20 @@ async def test_waitlist_checks_the_origin_against_the_host(store):
                                   headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
         with_port = await c.post("/waitlist", data=_form(email="f@example.com"),
                                  headers={"Origin": "http://test:8000", "Host": "test:8000"})
-    assert same.status_code == none.status_code == with_port.status_code == 200
+        # Lo que manda un navegador sin no-referrer: un Origin real y Sec-Fetch-Site. Un Origin real se compara con
+        # Host aunque Sec-Fetch-Site diga same-origin.
+        fetch_same = await c.post("/waitlist", data=_form(email="g@example.com"),
+                                  headers={"Origin": "http://test", "Sec-Fetch-Site": "same-origin"})
+        fetch_cross = await c.post("/waitlist", data=_form(email="h@example.com"),
+                                   headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+        forged = await c.post("/waitlist", data=_form(email="i@example.com"),
+                              headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"})
+    assert same.status_code == none.status_code == with_port.status_code == fetch_same.status_code == 200
     assert cross.status_code == port.status_code == null_cross.status_code == 403
+    assert fetch_cross.status_code == forged.status_code == 403
     assert "Error 403" in cross.text and "noindex" in cross.text and "evil.example" not in cross.text
-    assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com"]
+    assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com",
+                                                         "g@example.com"]
 
 
 @pytest.mark.db
@@ -459,6 +478,19 @@ async def test_waitlist_accepts_origin_null_from_the_same_origin_and_refuses_it_
     assert same.status_code == bare.status_code == none.status_code == 200
     assert cross.status_code == sibling.status_code == nav.status_code == 403
     assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com"]
+
+
+@pytest.mark.parametrize("headers", ({"Origin": "https://evil.example"},
+                                     {"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+                                     {"Sec-Fetch-Site": "same-site"}), ids=("origin", "null-cross-site", "same-site"))
+async def test_a_refused_post_points_to_the_form_on_this_site_not_to_an_expired_form(headers):
+    """El 403 del admin habla de un formulario vencido (su CSRF); el de la lista de espera dice qué hacer."""
+    async with _client(_app()) as c:
+        r = await c.post("/waitlist", data=_form(leave_blank="x"), headers=headers)  # la trampa: sin base
+    assert r.status_code == 403 and r.headers["content-type"].startswith("text/html")
+    assert "Error 403" in r.text and '<meta name="robots" content="noindex">' in r.text and NOT_AFFILIATED in r.text
+    assert ORIGIN_MESSAGE in r.text
+    assert "expired" not in r.text and "Reload the page" not in r.text and "evil.example" not in r.text
 
 
 async def test_a_cross_site_post_does_not_use_up_the_visitors_attempts():

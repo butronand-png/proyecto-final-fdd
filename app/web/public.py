@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import Response
 
 from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE
@@ -38,6 +38,8 @@ WAITLIST_WINDOW_S = 3600
 LIMIT_MESSAGE = "Too many sign-ups from your network right now. Please try again later."
 EMAIL_MESSAGE = "Please enter a valid email address."
 COMPANY_MESSAGE = "Please enter a valid company name."
+# El 403 de un POST de otro sitio. No usa el mensaje fijo del 403 (el del CSRF del admin: "This form expired").
+ORIGIN_MESSAGE = "Please use the sign-up form on this site."
 # Las corridas de un experimento: B0 y SB, y `n_arm` por brazo de intervención (fuentes, 4 dosis, 2 placebos y P16).
 CLIENT_SOURCES, STUDY_SOURCES, FIXED_ARMS = 10, 5, 7
 
@@ -119,8 +121,8 @@ async def join_waitlist(request: Request, email: Annotated[str, Form()] = "", co
     El origen va primero para que un sitio ajeno no gaste los intentos de quien lo visita. Un correo repetido
     (con o sin mayúsculas) recibe la misma página de gracias que uno nuevo: no se revela quién ya está inscrito.
     """
-    if not _same_origin(request):
-        raise HTTPException(403)
+    if not _same_origin(request):  # la página de error de siempre, con su propio mensaje
+        return render(request, "error.html", {"status_code": 403, "message": ORIGIN_MESSAGE}, status_code=403)
     settings = settings_of(request)
     ip_hash = hashlib.sha256((settings.secret_key + client_ip(request)).encode()).hexdigest()
     email, company = email.strip().lower(), company.strip()
