@@ -21,8 +21,8 @@ from app.extract import AliasMap
 from app.pricing import Usage
 from app.queue import MemoryQueue
 from app.report import build_report
-from app.web.main import create_app
-from app.web.report import is_study
+from app.web.main import WEB_DIR, create_app
+from app.web.report import freq_vs_cause, is_study
 from app.web.security import MemoryHits
 from tests.test_report import EXP, run, scenario
 
@@ -37,9 +37,20 @@ NOTICES = (
 # Nombres que ninguna página muestra. El segundo se arma por partes para que tampoco quede escrito en el repo.
 FORBIDDEN = ("quitafuentes", "jen" + "ga")
 HEADLINE = "Your recommendation rate fell from 83% to 13% when g2.com was blocked."
+NONE_MOVED = "None of your sources moved your recommendation rate detectably at this sample size."
 PLACEBO_LINE = ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
                 "+1 pt (PL:placebo-a.com) and −3 pts (P16).")
+ROUNDING = ("Rates and effects are rounded separately, so an effect can differ by 1 point from the gap between the "
+            "rates shown.")
+SPEARMAN = ("Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a Spearman "
+            "correlation of {}.")
+NOTHING_TO_COMPARE = "No source moved your rate detectably, so frequency and effect can't be compared yet."
+NO_REFERRER = '<meta name="referrer" content="no-referrer">'
 DOSE_DATA = re.compile(r'<script type="application/json" id="dose-data">(.*?)</script>', re.S)
+# Un estudio en el que ninguna fuente mueve la tasa del líder: cada brazo recomienda a hubspot casi tanto como B0
+# (38 de 40), con efectos distintos para que haya Spearman.
+STUDY_STILL = {"SRC:g2.com": 27, "SRC:reddit.com": 29, "SRC:capterra.com": 26, "SRC:nobody.example": 28,
+               "PL:placebo-a.com": 29, "P16": 28}
 
 
 def _app(store, tmp_path, **kw):
@@ -55,17 +66,23 @@ async def _client(app):
 
 
 async def _experiment(store, exp=EXP, *, status: str = "done", report: dict | None = None,
-                      engine_mode: str = "replay") -> tuple[int, str]:
-    """Un experimento con las entradas de `exp`, en `status`, con `report` guardado si se da."""
+                      engine_mode: str = "replay", phase: str | None = None) -> tuple[int, str]:
+    """Un experimento con las entradas de `exp`, en `status` y `phase`, con `report` guardado si se da."""
     eid, token = await store.create_experiment(
         query=exp["query"], brand=exp["brand"], brand_aliases=exp.get("brand_aliases", []),
         competitors=exp["competitors"], sources=exp["sources"], engine_mode=engine_mode, model=exp["model"],
         tool_version=exp["tool_version"], est_cost_usd=5.94)
     if report is not None:
         await store.save_report(eid, report)
-    if status != "queued":
-        await store.set_status(eid, status)
+    if status != "queued" or phase is not None:
+        await store.set_status(eid, status, phase=phase)
     return eid, token
+
+
+async def _one_run(store, eid: int) -> None:
+    """Los brazos de la línea base (B0 y SB, 3 corridas) y una corrida ok: el avance es "1 of 3"."""
+    await store.ensure_arms(eid, baseline_arms(2, 1))
+    await store.finish_run(f"{eid}|B0|0", _result(), [], 0.0)
 
 
 async def _done(store, exp=EXP, runs: list[dict] | None = None, **kw) -> tuple[int, str]:
@@ -81,14 +98,42 @@ async def _get(store, tmp_path, path: str, **kw) -> httpx.Response:
 
 
 def _rows(page: str) -> list[str]:
-    """El texto de cada fila de tabla de la página: sin etiquetas, con los espacios juntos y sin escapes."""
-    return [html.unescape(" ".join(re.sub(r"<[^>]+>", " ", tr).split()))
+    """El texto de cada fila de tabla de la página: sin etiquetas, con los espacios juntos y sin escapes. Un <wbr>
+    (dónde se puede partir un dominio) no es texto: se quita sin dejar espacio."""
+    return [html.unescape(" ".join(re.sub(r"<[^>]+>", " ", tr.replace("<wbr>", "")).split()))
             for tr in re.findall(r"<tr>.*?</tr>", page, re.S)]
 
 
 def _text(page: str) -> str:
     """El texto de la página sin etiquetas ni escapes, con los espacios juntos."""
     return html.unescape(" ".join(re.sub(r"<[^>]+>", "", page).split()))
+
+
+def _visible(page: str) -> str:
+    """Lo que se lee en la página: su texto sin el contenido de los <script> (el JSON de la curva)."""
+    return _text(re.sub(r"<script\b.*?</script>", " ", page, flags=re.S))
+
+
+def _recommend(runs: list[dict], brand: str, ks: dict[str, int]) -> list[dict]:
+    """Reescribe los brazos de `ks`: las primeras k corridas de cada uno recomiendan `brand` y las demás, nada."""
+    for x in runs:
+        if x["code"] in ks:
+            x["brands"] = [{"brand": brand, "label": "recommended", "rank": 1}] if x["idx"] < ks[x["code"]] else []
+    return runs
+
+
+def _luminance(color: str) -> float:
+    """Luminancia relativa de WCAG 2 de un color "rrggbb"."""
+    def channel(c: int) -> float:
+        c /= 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(color[i:i + 2], 16) for i in (0, 2, 4))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def _contrast(a: str, b: str) -> float:
+    hi, lo = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
 
 
 def _dose(page: str) -> dict:
@@ -113,11 +158,11 @@ async def test_report_page_shows_the_report_in_order(store, tmp_path):
     assert "<title>Acme · best crm for agencies?</title>" in page
     assert "Claude Haiku 5.5 via API · 360 runs · 2026-12-12" in page
     assert '<meta name="robots" content="noindex">' in page and '<meta name="referrer" content="no-referrer">' in page
-    # Las secciones en el orden del brief: encabezado, titular, marcas, fuentes, placebos, dosis, frecuencia
-    # contra causa, calidad y avisos.
+    # Las secciones en el orden del brief: encabezado, titular, marcas, fuentes (y la nota del redondeo), placebos,
+    # dosis, frecuencia contra causa, calidad y avisos.
     order = ["<h1>best crm for agencies?</h1>", HEADLINE, "Who Claude recommends", "not retrieved in baseline",
-             PLACEBO_LINE, "What holds up the leader", "g2.com moved your rate the most", "Measurement quality",
-             *NOTICES]
+             ROUNDING, PLACEBO_LINE, "What holds up the leader", "g2.com moved your rate the most",
+             "Measurement quality", *NOTICES]
     positions = [page.find(marker) for marker in order]
     assert -1 not in positions and positions == sorted(positions), dict(zip(order, positions))
     assert "Moves your rate" in page
@@ -157,13 +202,21 @@ async def test_sources_table_and_placebo_line(store, tmp_path):
     _, token = await _done(store)
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     rows = _rows(page)
+    # Tres columnas: la etiqueta va bajo la fuente, junto a su lugar en B0, para que a 390 px se lean la fuente, la
+    # etiqueta y el efecto sin desplazar la tabla.
+    assert "Source Rate without it Effect" in rows
     assert [row for row in rows if row.split()[0].endswith((".com", ".example"))] == [
-        "g2.com Retrieved in baseline: #1 13% −69 pts [−81, −47] pts Moves your rate",
-        "capterra.com Retrieved in baseline: #3 63% −19 pts [−39, +2] pts Possible effect",
-        "reddit.com Retrieved in baseline: #2 80% −3 pts [−22, +15] pts No detectable effect at this sample size",
-        "nobody.example not retrieved in baseline 83% +1 pt [−18, +18] pts No detectable effect at this sample size",
+        "g2.com Retrieved in baseline: #1 Moves your rate 13% −69 pts [−81, −47] pts",
+        "capterra.com Retrieved in baseline: #3 Possible effect 63% −19 pts [−39, +2] pts",
+        "reddit.com Retrieved in baseline: #2 No detectable effect at this sample size 80% −3 pts [−22, +15] pts",
+        "nobody.example not retrieved in baseline No detectable effect at this sample size 83% +1 pt [−18, +18] pts",
     ]
-    assert PLACEBO_LINE in html.unescape(page)
+    # Un dominio largo se parte solo después de sus puntos, para no ensanchar la tabla en un teléfono.
+    assert '<th scope="row">nobody.<wbr>example <span class="sub">' in page
+    # La nota del redondeo va justo bajo la tabla: el titular dice "83% to 13%" y la fila, "−69 pts".
+    text = html.unescape(page)
+    table_end = text.index("</table>", text.index("What blocking each source did"))
+    assert table_end < text.index(ROUNDING) < text.index(PLACEBO_LINE)
     assert re.search(r'(src|href|action)="(https?:)?//', page) is None  # ni enlaces a las fuentes ni CDN
 
 
@@ -203,6 +256,68 @@ async def test_frequency_against_cause_and_quality(store, tmp_path):
 
 
 @pytest.mark.db
+async def test_no_moving_source_still_shows_the_spearman(store, tmp_path):
+    # g2.com baja a 22 de 30: ninguna fuente tiene q < 0.10, pero hay 3 fuentes recuperadas en B0 con efectos
+    # distintos, así que el Spearman existe (spec 19.4) y se muestra.
+    runs = _recommend(scenario(), "monday", {"SRC:g2.com": 22})
+    _, token = await _done(store, runs=runs)
+    text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert NONE_MOVED in text
+    assert ("No source moved your rate detectably at this sample size. " + SPEARMAN.format("−0.50")) in text
+    assert NOTHING_TO_COMPARE not in text
+
+
+@pytest.mark.db
+async def test_the_top_source_was_not_retrieved_in_the_baseline(store, tmp_path):
+    # nobody.example (sin lugar en B0) baja a 4 de 30 y g2.com sube a 25: la fuente que más mueve no tiene rango.
+    runs = _recommend(scenario(), "monday", {"SRC:g2.com": 25, "SRC:nobody.example": 4})
+    _, token = await _done(store, runs=runs)
+    text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "Your recommendation rate fell from 83% to 13% when nobody.example was blocked." in text
+    assert ("nobody.example moved your rate the most; it was not retrieved in the baseline. "
+            + SPEARMAN.format("−1.00")) in text
+
+
+@pytest.mark.db
+async def test_one_placebo_and_no_source_arms(store, tmp_path):
+    # Solo B0 y un placebo: sin tabla de fuentes (ni su nota del redondeo) y un placebo sin "and".
+    runs = [x for x in scenario() if x["code"] in ("B0", "PL:placebo-a.com")]
+    _, token = await _done(store, runs=runs)
+    text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "No source arms were run for this question." in text and ROUNDING not in text
+    assert ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
+            "+1 pt (PL:placebo-a.com).") in text
+    assert NONE_MOVED in text and NOTHING_TO_COMPARE in text
+
+
+@pytest.mark.db
+async def test_a_placebo_without_ok_runs_shows_no_data(store, tmp_path):
+    runs = scenario()
+    for x in runs:
+        if x["code"] == "P16":
+            x.update(status="error", results=None, brands=None)
+    _, token = await _done(store, runs=runs)
+    text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
+            "+1 pt (PL:placebo-a.com) and no data (P16).") in text
+
+
+def test_frequency_sentence_branches_name_the_brand_in_study_mode():
+    def fvc(top: str | None, rank: int | None, spearman: float | None) -> dict:
+        return {"top_causal": top, "top_causal_freq_rank": rank, "spearman": spearman}
+
+    assert freq_vs_cause(fvc(None, None, None)) == NOTHING_TO_COMPARE
+    assert freq_vs_cause(fvc(None, None, None), "HubSpot") == (
+        "No source moved HubSpot's rate detectably, so frequency and effect can't be compared yet.")
+    assert freq_vs_cause(fvc(None, None, 0.4), "HubSpot") == (
+        "No source moved HubSpot's rate detectably at this sample size. " + SPEARMAN.format("0.40"))
+    assert freq_vs_cause(fvc("g2.com", 2, None), "HubSpot") == (
+        "g2.com moved HubSpot's rate the most; it was #2 by how often Claude retrieved it in the baseline.")
+    assert freq_vs_cause(fvc("g2.com", None, -0.004)) == (
+        "g2.com moved your rate the most; it was not retrieved in the baseline. " + SPEARMAN.format("0.00"))
+
+
+@pytest.mark.db
 async def test_rose_headline_and_the_sections_without_data(store, tmp_path):
     # Bloquear x.com sube la tasa: 10 de 40 en B0 y 25 de 30 sin x.com. Sin SB, sin dosis y sin placebos.
     runs = [run("B0", "baseline", i, ["monday"] if i < 10 else [], ["x.com"], dose=0) for i in range(40)]
@@ -221,43 +336,87 @@ async def test_rose_headline_and_the_sections_without_data(store, tmp_path):
 async def test_brand_absent_from_the_baseline(store, tmp_path):
     _, token = await _done(store, {**EXP, "brand": "Pipedrive"})
     page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
-    headline = "None of your sources moved your recommendation rate detectably at this sample size."
     notice = "Claude did not recommend Pipedrive in the baseline runs."  # la marca como se escribió
-    assert headline in page and notice in page and page.index(headline) < page.index(notice)
-    assert "No source moved your rate detectably, so frequency and effect can't be compared yet." in page
+    assert NONE_MOVED in page and notice in page and page.index(NONE_MOVED) < page.index(notice)
+    # Sin fuente que mueva la tasa y sin Spearman (todos los efectos son 0): no hay nada que comparar.
+    assert NOTHING_TO_COMPARE in page and "Spearman" not in page
     assert "fell from" not in page
 
 
 @pytest.mark.db
-async def test_a_source_arm_without_ok_runs_shows_no_data(store, tmp_path):
+@pytest.mark.parametrize("n, rate", [
+    (0, 0.0),  # lo que guarda build_report para un brazo sin corridas ok
+    (0, None),
+    (3, None),  # una tasa None con conteo: la página tampoco la formatea (pct(None) sería un 500)
+])
+async def test_a_source_arm_without_ok_runs_shows_no_data_and_no_verdict(store, tmp_path, n, rate):
     runs = scenario()
     for i in range(3):
         x = run("SRC:ghost.example", "source", i, [], target="ghost.example", blocked=["ghost.example"])
         x.update(status="error", results=None, brands=None)
         runs.append(x)
-    _, token = await _done(store, {**EXP, "sources": [*EXP["sources"], "ghost.example"]}, runs)
+    exp = {**EXP, "sources": [*EXP["sources"], "ghost.example"]}
+    report = build_report(exp, runs, aliases=AliasMap.for_experiment(exp["brand"], [], exp["competitors"]))
+    ghost = next(s for s in report["sources"] if s["source"] == "ghost.example")
+    # La etiqueta guardada no cambia (dice "No detectable effect…" de una muestra de 0); la página no la muestra.
+    assert ghost["n"] == 0 and ghost["diff"] is None and ghost["label"] == "No detectable effect at this sample size"
+    ghost.update(n=n, rate=rate)
+    _, token = await _experiment(store, exp, report=report)
     rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
-    assert "ghost.example not retrieved in baseline no data no data No detectable effect at this sample size" in rows
+    assert "ghost.example not retrieved in baseline no data no data no data" in rows
 
 
 @pytest.mark.db
 async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     # Modo estudio: sin marca ni fuentes; el pipeline deja como marca la más recomendada en B0 (aquí ya puesta).
+    # En las fuentes del escenario nadie recomienda a hubspot, así que todas mueven su tasa.
     _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []})
     page = (await _get(store, tmp_path, f"/r/{token}")).text
-    assert ("Study mode: the analyzed brand is hubspot, the brand Claude recommended most in the baseline."
-            in html.unescape(page))
+    text = _visible(page)
+    assert "Study mode: the analyzed brand is hubspot, the brand Claude recommended most in the baseline." in text
     assert [row for row in _rows(page) if row.startswith("hubspot")] == ["hubspot Leader 95% [83%, 99%] 90% [70%, 97%]"]
     # Su única serie es la del líder: se llama así y lleva ese papel, que es el que elige el estilo en report.js.
     assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("hubspot (leader)", "leader")]
+    # Nadie escribió esta marca: ninguna frase dice "your"; nombran la marca analizada.
+    assert re.search(r"\byour\b", text, re.I) is None, text
+    assert "hubspot's recommendation rate fell from 95% to 0% when capterra.com was blocked." in text
+    assert ("hubspot's recommendation rate with each source blocked, and the effect: that rate minus hubspot's "
+            "baseline rate, in percentage points, with a 95% interval.") in text
+    assert "g2.com Retrieved in baseline: #1 Moves the leader's rate 0% −95 pts [−99, −79] pts" in _rows(page)
+    assert ("Placebo arms (domains Claude did not retrieve for this question) changed hubspot's rate by "
+            "−95 pts (PL:placebo-a.com) and −95 pts (P16).") in text
+    assert ("capterra.com moved hubspot's rate the most; it was #3 by how often Claude retrieved it in the "
+            "baseline.") in text
+    assert 'class="verdict verdict-moves"' in page  # la clase sigue a la etiqueta guardada
 
 
 @pytest.mark.db
-@pytest.mark.parametrize("brand, row", [
-    ("Monday", "Monday You 83% [68%, 91%] 10% [3%, 30%]"),
-    ("Pipedrive", "Pipedrive You 0% [0%, 9%] 0% [0%, 16%]"),  # nunca recomendada en B0
+async def test_study_mode_uses_a_typed_competitor_name_and_never_says_your(store, tmp_path):
+    # Un estudio con un competidor escrito, "HubSpot", que resulta ser el líder: el pipeline guardó la marca
+    # normalizada ("hubspot"), pero el nombre escrito gana en todas partes. Ninguna fuente mueve su tasa.
+    exp = {**EXP, "brand": "hubspot", "sources": [], "competitors": ["HubSpot"]}
+    _, token = await _done(store, exp, _recommend(scenario(), "hubspot", STUDY_STILL))
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    text = _visible(page)
+    assert "hubspot" not in text and re.search(r"\byour\b", text, re.I) is None, text
+    assert "Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline." in text
+    assert "None of the tested sources moved HubSpot's recommendation rate detectably at this sample size." in text
+    assert "HubSpot Leader 95% [83%, 99%] 90% [70%, 97%]" in _rows(page)
+    assert ("Placebo arms (domains Claude did not retrieve for this question) changed HubSpot's rate by "
+            "+2 pts (PL:placebo-a.com) and −2 pts (P16).") in text
+    assert ("No source moved HubSpot's rate detectably at this sample size. " + SPEARMAN.format("−0.50")) in text
+    assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("HubSpot (leader)", "leader")]
+    assert "HubSpot (leader): trend" in text
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("brand, row, headline", [
+    ("Monday", "Monday You 83% [68%, 91%] 10% [3%, 30%]", HEADLINE),
+    # Nunca recomendada en B0. Las fuentes las eligió el pipeline (las más recuperadas), no el cliente.
+    ("Pipedrive", "Pipedrive You 0% [0%, 9%] 0% [0%, 16%]",
+     "None of the tested sources moved your recommendation rate detectably at this sample size."),
 ])
-async def test_a_typed_brand_without_sources_is_the_client_not_a_study(store, tmp_path, brand, row):
+async def test_a_typed_brand_without_sources_is_the_client_not_a_study(store, tmp_path, brand, row, headline):
     # Sin fuentes el reporte dice mode "study" (se bloquean las 5 más recuperadas en B0), pero la marca la escribió
     # el usuario y no es el líder: la página es la del cliente, sin la frase del modo estudio.
     _, token = await _done(store, {**EXP, "brand": brand, "sources": []})
@@ -269,6 +428,24 @@ async def test_a_typed_brand_without_sources_is_the_client_not_a_study(store, tm
         (f"{brand} (you)", "client"), ("HubSpot (leader)", "leader")]
     text = _text(page)
     assert f"{brand} (you): trend" in text and "HubSpot (leader): trend" in text
+    # Las demás frases siguen diciendo "your".
+    assert headline in text and NONE_MOVED not in text
+    assert "Placebo arms (domains Claude did not retrieve for this question) changed your rate by" in text
+
+
+@pytest.mark.db
+async def test_a_client_that_leads_is_labeled_you_and_leader(store, tmp_path):
+    # Sin hubspot en B0, Monday es el líder: una sola serie, con el estilo del cliente.
+    runs = scenario()
+    for x in runs:
+        if x["code"] == "B0":
+            x["brands"] = [b for b in x["brands"] if b["brand"] != "hubspot"]
+    _, token = await _done(store, {**EXP, "brand": "Monday"}, runs)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert "Monday You · Leader 83% [68%, 91%] 10% [3%, 30%]" in _rows(page)
+    assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("Monday (you, leader)", "client")]
+    assert "Domains blocked Monday (you, leader)" in _rows(page)
+    assert "Monday (you, leader): trend p < 0.001, q < 0.001" in _text(page)
 
 
 def test_is_study_only_when_the_analyzed_brand_is_the_leader_without_sources():
@@ -309,18 +486,25 @@ async def test_report_escapes_what_the_user_typed(store, tmp_path):
 # --- experimentos sin terminar y enlaces desconocidos ---
 
 @pytest.mark.db
-@pytest.mark.parametrize("status, sentence", [
-    ("queued", "This experiment is still running (1 of 3 runs)."),
-    ("running", "This experiment is still running (1 of 3 runs)."),
-    ("paused_budget", "This experiment is still running (1 of 3 runs)."),
-    ("error", "This experiment stopped before finishing (1 of 3 runs)."),
+@pytest.mark.parametrize("status, phase, arms, sentence", [
+    # `planned` cuenta solo los brazos ya creados: antes del worker no hay ninguno.
+    ("queued", None, False, "This experiment hasn't started yet."),
+    # En la línea base solo existen B0 y SB: el total crece después, así que se dice de qué fase es.
+    ("running", "baseline", True, "This experiment is still running (baseline: 1 of 3 runs)."),
+    ("running", "interventions", True, "This experiment is still running (1 of 3 runs)."),
+    ("paused_budget", "baseline", True, "This experiment is still running (baseline: 1 of 3 runs)."),
+    ("paused_budget", "interventions", True, "This experiment is still running (1 of 3 runs)."),
+    ("error", "baseline", True, "This experiment stopped before finishing (baseline: 1 of 3 runs)."),
+    ("error", "interventions", True, "This experiment stopped before finishing (1 of 3 runs)."),
+    ("error", None, False, "This experiment stopped before it started."),  # cancelado antes de empezar
 ])
-async def test_unfinished_experiment_shows_only_its_progress(store, tmp_path, status, sentence):
-    eid, token = await _experiment(store, status=status)
-    await store.ensure_arms(eid, baseline_arms(2, 1))
-    await store.finish_run(f"{eid}|B0|0", _result(), [], 0.0)
+async def test_unfinished_experiment_shows_only_its_progress(store, tmp_path, status, phase, arms, sentence):
+    eid, token = await _experiment(store, status=status, phase=phase)
+    if arms:
+        await _one_run(store, eid)
     r = await _get(store, tmp_path, f"/r/{token}")
-    assert r.status_code == 200 and sentence in r.text
+    assert r.status_code == 200 and sentence in _text(r.text)
+    assert len(re.findall(r"This experiment", r.text)) == 1
     assert "<title>Acme · best crm for agencies?</title>" in r.text and 'content="noindex"' in r.text
     for body in ("recommendation rate", "Who Claude recommends", "dose-data", "runs.csv", NOTICES[0]):
         assert body not in r.text, body
@@ -329,9 +513,10 @@ async def test_unfinished_experiment_shows_only_its_progress(store, tmp_path, st
 @pytest.mark.db
 async def test_an_error_experiment_with_a_saved_report_still_shows_only_its_progress(store, tmp_path):
     # Cancelado mientras se armaba el reporte: el reporte quedó guardado, pero el experimento no terminó.
-    _, token = await _done(store, status="error")
+    eid, token = await _done(store, status="error", phase="report")
+    await _one_run(store, eid)
     page = (await _get(store, tmp_path, f"/r/{token}")).text
-    assert "This experiment stopped before finishing (0 of 0 runs)." in page and HEADLINE not in page
+    assert "This experiment stopped before finishing (1 of 3 runs)." in page and HEADLINE not in page
 
 
 @pytest.mark.db
@@ -341,7 +526,7 @@ async def test_unknown_token_is_404(store, tmp_path):
         for path in ("/r/not-a-token", "/r/not-a-token/runs.csv", "/r/%00", "/r/a%00b/runs.csv", "/r/" + "x" * 300):
             r = await c.get(path)
             assert r.status_code == 404, path
-            assert "Not found." in r.text and 'content="noindex"' in r.text, path
+            assert "Not found." in r.text and 'content="noindex"' in r.text and NO_REFERRER in r.text, path
 
 
 @pytest.mark.db
@@ -366,11 +551,29 @@ async def test_runs_csv_is_the_admin_csv(store, tmp_path):
         csrf = re.search(r'name="csrf" value="([^"]+)"', login.text).group(1)
         assert (await c.post("/admin/login", data={"password": PW, "csrf": csrf})).status_code == 303
         admin_csv = await c.get(f"/admin/experiments/{eid}/runs.csv")
-    assert f'href="/r/{token}/runs.csv"' in page
+    assert f'<a href="/r/{token}/runs.csv" rel="nofollow">' in page
     assert client_csv.status_code == 200 and admin_csv.status_code == 200
     assert client_csv.content == admin_csv.content and len(client_csv.text.splitlines()) == 5
     assert client_csv.headers["content-type"] == "text/csv; charset=utf-8"
     assert client_csv.headers["content-disposition"] == 'attachment; filename="runs.csv"'
+    assert client_csv.headers["x-robots-tag"] == "noindex, nofollow"  # un buscador no indexa el CSV ni su enlace
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("status, saved_report", [
+    ("queued", False), ("running", False), ("paused_budget", False), ("error", False),
+    ("error", True),  # con reporte guardado, pero la página no lo muestra
+    ("done", False),  # terminado sin reporte: la página es un 404
+])
+async def test_runs_csv_is_404_unless_the_page_shows_the_report(store, tmp_path, status, saved_report):
+    if saved_report:
+        eid, token = await _done(store, status=status)
+    else:
+        eid, token = await _experiment(store, status=status)
+    await _one_run(store, eid)  # tiene corridas: lo que cierra el CSV es el estado
+    r = await _get(store, tmp_path, f"/r/{token}/runs.csv")
+    assert r.status_code == 404 and "Not found." in r.text and NO_REFERRER in r.text
+    assert "text/csv" not in r.headers["content-type"]
 
 
 @pytest.mark.db
@@ -381,3 +584,20 @@ async def test_an_imported_report_has_no_runs_csv(store, tmp_path):
         r = await c.get(f"/r/{token}/runs.csv")
     assert HEADLINE in page and "runs.csv" not in page
     assert r.status_code == 404 and "Not found." in r.text
+
+
+# --- la gráfica ---
+
+def test_the_series_colors_have_3_to_1_contrast_with_the_page():
+    # WCAG 1.4.11: una línea o un punto de la gráfica necesita 3:1 contra lo que tiene detrás, la tarjeta blanca
+    # (--card), y también contra el fondo de la página (--page). La banda lo–hi usa el mismo color, translúcido.
+    js = (WEB_DIR / "static" / "report.js").read_text(encoding="utf-8")
+    css = (WEB_DIR / "static" / "style.css").read_text(encoding="utf-8")
+    backgrounds = [re.search(rf"{var}: #([0-9a-f]{{6}});", css).group(1) for var in ("--card", "--page")]
+    for role in ("client", "leader"):
+        m = re.search(rf'{role}: {{ color: "#([0-9a-f]{{6}})", band: "rgba\((\d+), (\d+), (\d+), 0\.10\)"', js)
+        assert m, role
+        color = m.group(1)
+        assert tuple(int(color[i:i + 2], 16) for i in (0, 2, 4)) == tuple(int(x) for x in m.group(2, 3, 4)), role
+        for bg in backgrounds:
+            assert _contrast(color, bg) >= 3.0, (role, color, bg, round(_contrast(color, bg), 2))

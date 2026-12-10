@@ -137,14 +137,17 @@ tbody th {
 }
 tbody tr:last-child th { border-bottom: 0; }
 td.num { white-space: nowrap; font-variant-numeric: tabular-nums; }
-td.result { min-width: 9rem; }
 .sub, .ci { display: block; color: var(--muted); font-size: .85rem; font-weight: 400; }
+/* La etiqueta de una fuente va bajo su nombre: en un teléfono se leen la fuente, la etiqueta y el efecto sin
+   desplazar la tabla. Si no cabe en una línea, se parte y la píldora queda como un rectángulo redondeado. */
 .verdict {
-  display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .85rem;
+  display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: .85rem; font-weight: 400;
   background: #eef0f3; color: var(--ink);
 }
+th .verdict { margin-top: 6px; }
 .verdict-moves { background: #dbe7fe; color: #1e3a8a; font-weight: 600; }
 .verdict-possible { background: #fef0c7; color: #7a2e0e; }
+.table-note { margin: 0 0 12px; }
 .chart { position: relative; height: 18rem; margin: 0 0 16px; }
 .chart canvas { max-width: 100%; }
 .trend { margin: 12px 0 4px; padding-left: 1.25rem; }
@@ -157,6 +160,7 @@ td.result { min-width: 9rem; }
 @media (max-width: 560px) {
   h1 { font-size: 1.35rem; }
   .card { padding: 16px; }
+  .card th, .card td { padding-left: 8px; padding-right: 8px; }
   .facts { grid-template-columns: 1fr; gap: 0; }
   .facts dd { margin-bottom: 10px; }
 }

@@ -3,7 +3,8 @@ import pytest
 
 from app.config import Settings
 from app.queue import MemoryQueue
-from app.web.formatting import MINUS, NO_DATA, pct_interval, pts, pts_interval, pvalue
+from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE
+from app.web.formatting import MINUS, NO_DATA, pct_interval, pts, pts_interval, pvalue, rho, verdict
 from app.web.main import create_app
 
 
@@ -58,9 +59,31 @@ def test_pvalue(p, name, text):
     assert pvalue(p, name) == text
 
 
+@pytest.mark.parametrize("x, text", [
+    (-0.004, "0.00"),  # redondea a cero: sin signo
+    (-0.4, "−0.40"),
+    (0, "0.00"),
+    (1, "1.00"),
+    (-1, "−1.00"),
+    (0.5, "0.50"),
+    (None, "no data"),
+])
+def test_rho(x, text):
+    assert rho(x) == text
+
+
+def test_verdict_names_the_leader_only_in_study_mode():
+    assert verdict(LABEL_MOVES) == verdict(LABEL_MOVES, False) == "Moves your rate"
+    assert verdict(LABEL_MOVES, True) == "Moves the leader's rate"
+    for label in (LABEL_POSSIBLE, LABEL_NONE):  # las otras etiquetas no dicen "your"
+        assert verdict(label) == verdict(label, True) == label
+
+
 def test_the_app_registers_the_formats_as_jinja_filters():
     env = create_app(Settings(_env_file=None), queue=MemoryQueue()).state.templates.env
     template = env.from_string("{{ r|pct }} {{ d|pts }} {{ lo|pts_interval(hi) }} {{ a|pct_interval(b) }} "
-                               "{{ p|pvalue }} {{ q|pvalue('q') }}")
-    assert template.render(r=0.825, d=-0.6917, lo=-0.8104, hi=-0.4735, a=0.6805, b=0.9125, p=0.04, q=1e-9) == (
-        "83% −69 pts [−81, −47] pts [68%, 91%] p = 0.040 q &lt; 0.001")  # autoescape: "<" va escapado
+                               "{{ p|pvalue }} {{ q|pvalue('q') }} {{ c|rho }} {{ m|verdict(true) }}")
+    # autoescape: "<" y "'" van escapados
+    assert template.render(r=0.825, d=-0.6917, lo=-0.8104, hi=-0.4735, a=0.6805, b=0.9125, p=0.04, q=1e-9, c=-0.4,
+                           m=LABEL_MOVES) == (
+        "83% −69 pts [−81, −47] pts [68%, 91%] p = 0.040 q &lt; 0.001 −0.40 Moves the leader&#39;s rate")

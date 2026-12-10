@@ -28,7 +28,7 @@ from app.report import pct
 from app.store import Store
 from app.web.admin import admin_router, auth_router
 from app.web.common import render
-from app.web.formatting import pct_interval, pts, pts_interval, pvalue
+from app.web.formatting import pct_interval, pts, pts_interval, pvalue, rho, verdict
 from app.web.report import report_router
 from app.web.security import Hits, MemoryHits, RedisHits, csrf_token
 
@@ -90,9 +90,9 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
                                                        autoescape=True))
     templates.env.globals.update(product_name=settings.product_name, csrf_token=csrf_token,
                                  status_labels=STATUS_LABELS)
-    # Los formatos de las cifras (R52), los mismos en el reporte, la metodología y el estudio.
+    # Los formatos de las cifras (R52) y de las etiquetas (R64), los mismos en el reporte, la metodología y el estudio.
     templates.env.filters.update(pct=pct, pts=pts, pts_interval=pts_interval, pct_interval=pct_interval,
-                                 pvalue=pvalue)
+                                 pvalue=pvalue, rho=rho, verdict=verdict)
     app.state.templates = templates
 
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key,

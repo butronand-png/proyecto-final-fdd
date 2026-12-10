@@ -12,11 +12,12 @@
   var dose = JSON.parse(source.textContent);
 
   // El color sigue al papel, no al orden: el cliente siempre azul y el líder siempre naranja (paleta validada
-  // para daltonismo). El naranja no llega a 3:1 contra el blanco, así que la forma del punto, la leyenda y la
-  // tabla también dicen qué serie es cuál.
+  // para daltonismo). El naranja es el paso oscuro de esa paleta: 3.3:1 contra la tarjeta blanca y 3.1:1 contra
+  // el fondo de la página (WCAG 1.4.11 pide 3:1). La forma del punto, la leyenda y la tabla también dicen qué
+  // serie es cuál.
   var STYLE = {
     client: { color: "#257de0", band: "rgba(37, 125, 224, 0.10)", point: "circle" },
-    leader: { color: "#f47230", band: "rgba(244, 114, 48, 0.10)", point: "rectRot" }
+    leader: { color: "#e76624", band: "rgba(231, 102, 36, 0.10)", point: "rectRot" }
   };
   var INK = "#17191e";
   var MUTED = "#5b6370";

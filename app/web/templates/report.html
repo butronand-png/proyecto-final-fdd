@@ -8,15 +8,17 @@
 {% endif %}{% endblock %}
 {% block content %}
 {% macro rate(r) %}{% if r.n %}{{ r.rate|pct }} <span class="ci">{{ r.lo|pct_interval(r.hi) }}</span>{% else %}no data{% endif %}{% endmacro %}
+{# Un dominio que solo se parte después de sus puntos ("softwareadvice.<wbr>com"): en un teléfono no ensancha la tabla. #}
+{% macro domain(name) %}{% for part in name.split(".") %}{% if not loop.first %}.<wbr>{% endif %}{{ part }}{% endfor %}{% endmacro %}
 <h1>{{ exp.query }}</h1>
 {% if not report %}
 <section class="card">
-  <p>{% if exp.status == "error" %}This experiment stopped before finishing{% else %}This experiment is still running{% endif %} ({{ progress.ok }} of {{ progress.planned }} runs).</p>
+  <p>{{ progress_sentence }}</p>
 </section>
 {% else %}
 <p class="report-meta">Claude Haiku 5.5 via API · {{ report.n_runs }} runs · {{ report.date }}</p>
 {% if study %}
-<p class="muted">Study mode: the analyzed brand is {{ brand }}, the brand Claude recommended most in the baseline. “Your rate” on this page means its recommendation rate.</p>
+<p class="muted">Study mode: the analyzed brand is {{ brand }}, the brand Claude recommended most in the baseline.</p>
 {% endif %}
 
 <section class="card headline-card">
@@ -43,25 +45,26 @@
 
 <section class="card">
   <h2>What blocking each source did</h2>
-  <p class="hint">Your recommendation rate with each source blocked, and the effect: that rate minus your baseline rate, in percentage points, with a 95% interval.</p>
+  <p class="hint">{{ sources_hint }}</p>
   {% if report.sources %}
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th scope="col">Source</th><th scope="col">Rate without it</th><th scope="col">Effect</th><th scope="col">Result</th></tr>
+        <tr><th scope="col">Source</th><th scope="col">Rate without it</th><th scope="col">Effect</th></tr>
       </thead>
       <tbody>
-        {% for s in report.sources %}
+        {% for s in report.sources %}{% set no_data = not s.n or s.rate is none %}
         <tr>
-          <th scope="row">{{ s.source }} <span class="sub">{% if s.retrieved_in_b0 %}Retrieved in baseline: #{{ s.freq_rank }}{% else %}not retrieved in baseline{% endif %}</span></th>
-          <td class="num">{% if s.n %}{{ s.rate|pct }}{% else %}no data{% endif %}</td>
+          <th scope="row">{{ domain(s.source) }} <span class="sub">{% if s.retrieved_in_b0 %}Retrieved in baseline: #{{ s.freq_rank }}{% else %}not retrieved in baseline{% endif %}</span>
+            <span class="verdict verdict-{{ 'none' if no_data else label_classes.get(s.label, 'none') }}">{% if no_data %}no data{% else %}{{ s.label|verdict(study) }}{% endif %}</span></th>
+          <td class="num">{% if no_data %}no data{% else %}{{ s.rate|pct }}{% endif %}</td>
           <td class="num">{% if s.diff is not none %}{{ s.diff|pts }} <span class="ci">{{ s.diff_lo|pts_interval(s.diff_hi) }}</span>{% else %}no data{% endif %}</td>
-          <td class="result"><span class="verdict verdict-{{ label_classes.get(s.label, 'none') }}">{{ s.label }}</span></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  <p class="hint table-note">Rates and effects are rounded separately, so an effect can differ by 1 point from the gap between the rates shown.</p>
   {% else %}
   <p class="muted">No source arms were run for this question.</p>
   {% endif %}
@@ -117,7 +120,7 @@
   {% else %}
   <p>No quality alerts.</p>
   {% endif %}
-  {% if progress.planned %}<p><a href="/r/{{ exp.public_token }}/runs.csv">Download the runs (CSV)</a></p>{% endif %}
+  {% if progress.planned %}<p><a href="/r/{{ exp.public_token }}/runs.csv" rel="nofollow">Download the runs (CSV)</a></p>{% endif %}
 </section>
 
 {% if report.notes %}
