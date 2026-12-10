@@ -24,6 +24,7 @@ from app.queue import MemoryQueue
 from app.report import LEAK_ALERT, TRUNCATED_ALERT
 from app.web.main import create_app
 from app.web.security import MemoryHits
+from tests.test_web_report import _done
 
 SECRET = "waitlist test secret key, long enough"
 CONTACT = "contact@example.org"
@@ -550,6 +551,19 @@ async def test_a_cross_site_post_does_not_use_up_the_visitors_attempts():
             assert (await c.post("/waitlist", data=_form(), headers={"Origin": "https://evil.example"})
                     ).status_code == 403
         assert (await c.post("/waitlist", data=_form(leave_blank="x"))).status_code == 200
+
+
+@pytest.mark.db
+async def test_public_pages_set_no_cookies(store):
+    # P5: el aviso de privacidad lo promete ("The public pages set no cookies"); solo el admin abre una sesión.
+    _, token = await _done(store)
+    pages = [*PAGES, "/study", f"/r/{token}"]
+    async with _client(_app(store=store)) as c:
+        responses = [await c.get(path) for path in pages]
+        assert c.cookies == {}
+    assert [r.status_code for r in responses] == [200] * len(pages)
+    assert "The public pages set no cookies" in responses[PAGES.index("/privacy")].text
+    assert [path for path, r in zip(pages, responses) if "set-cookie" in r.headers] == []
 
 
 async def test_waitlist_needs_no_session_or_csrf():
