@@ -66,13 +66,19 @@ def progress_sentence(exp: dict, progress: dict) -> str:
 
     `planned` cuenta solo los brazos ya creados: ninguno hasta que el worker empieza, la línea base (B0 y SB) durante
     ella, y las intervenciones al terminarla. Por eso, en la línea base el total se presenta como el de esa fase.
+    Uno pausado por un tope de gasto no corre: dice que está en pausa y que seguirá después, sin el tope ni su monto
+    (dinero X1).
     """
-    stopped = exp["status"] == "error"
+    stopped, paused = exp["status"] == "error", exp["status"] == "paused_budget"
     if not progress["planned"]:
+        if paused:
+            return "This experiment is paused and will continue later."
         return "This experiment stopped before it started." if stopped else "This experiment hasn't started yet."
     count = f"{progress['ok']} of {progress['planned']} runs"
     if exp["phase"] == "baseline":
         count = f"baseline: {count}"
+    if paused:
+        return f"This experiment is paused and will continue later ({count} done)."
     return f"This experiment {'stopped before finishing' if stopped else 'is still running'} ({count})."
 
 

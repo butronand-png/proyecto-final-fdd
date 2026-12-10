@@ -624,8 +624,11 @@ async def test_report_escapes_what_the_user_typed(store, tmp_path):
     # En la línea base solo existen B0 y SB: el total crece después, así que se dice de qué fase es.
     ("running", "baseline", True, "This experiment is still running (baseline: 1 of 3 runs)."),
     ("running", "interventions", True, "This experiment is still running (1 of 3 runs)."),
-    ("paused_budget", "baseline", True, "This experiment is still running (baseline: 1 of 3 runs)."),
-    ("paused_budget", "interventions", True, "This experiment is still running (1 of 3 runs)."),
+    # Pausado por un tope de gasto (dinero X1): no corre, así que no dice "still running", ni el tope ni su monto.
+    ("paused_budget", "baseline", True, "This experiment is paused and will continue later (baseline: 1 of 3 runs "
+                                        "done)."),
+    ("paused_budget", "interventions", True, "This experiment is paused and will continue later (1 of 3 runs done)."),
+    ("paused_budget", None, False, "This experiment is paused and will continue later."),
     ("error", "baseline", True, "This experiment stopped before finishing (baseline: 1 of 3 runs)."),
     ("error", "interventions", True, "This experiment stopped before finishing (1 of 3 runs)."),
     ("error", None, False, "This experiment stopped before it started."),  # cancelado antes de empezar
@@ -640,6 +643,9 @@ async def test_unfinished_experiment_shows_only_its_progress(store, tmp_path, st
     assert "<title>Acme · best crm for agencies?</title>" in r.text and 'content="noindex"' in r.text
     for body in ("recommendation rate", "Who Claude recommends", "dose-data", "runs.csv", NOTICES[0]):
         assert body not in r.text, body
+    if status == "paused_budget":
+        text = _text(r.text)
+        assert "still running" not in text and re.search(r"\bcaps?\b|USD|budget|spend", text, re.I) is None, text
 
 
 @pytest.mark.db
