@@ -222,16 +222,19 @@ async def test_sources_table_and_placebo_line(store, tmp_path):
     _, token = await _done(store)
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     rows = _rows(page)
-    # Tres columnas: la etiqueta va bajo la fuente, junto a su lugar en B0, para que a 390 px se lean la fuente, la
-    # etiqueta y el efecto sin desplazar la tabla.
+    # Tres columnas: la etiqueta va bajo la fuente, junto a su lugar en B0 y con su q debajo (S4: el README promete un
+    # q por fuente), para que a 390 px se lean la fuente, la etiqueta y el efecto sin desplazar la tabla.
     assert "Source Rate without it Effect" in rows
     assert [row for row in rows if row.split()[0].endswith((".com", ".example"))] == [
-        "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves your rate 13% −69 pts [−81, −47] pts",
-        "capterra.com Retrieved in baseline: #3, in 10 of 40 runs Possible effect 63% −19 pts [−39, +2] pts",
-        "reddit.com Retrieved in baseline: #2, in 20 of 40 runs No detectable effect at this sample size 80% −3 pts "
-        "[−22, +15] pts",
-        "nobody.example not retrieved in baseline No detectable effect at this sample size 83% +1 pt [−18, +18] pts",
+        "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves your rate q < 0.001 13% −69 pts [−81, −47] pts",
+        "capterra.com Retrieved in baseline: #3, in 10 of 40 runs Possible effect q = 0.196 63% −19 pts [−39, +2] pts",
+        "reddit.com Retrieved in baseline: #2, in 20 of 40 runs No detectable effect at this sample size q = 1.000 80% "
+        "−3 pts [−22, +15] pts",
+        "nobody.example not retrieved in baseline No detectable effect at this sample size q = 1.000 83% +1 pt "
+        "[−18, +18] pts",
     ]
+    assert ("Each label comes with q, the effect's p-value adjusted for testing several sources: "
+            "“Moves your rate” needs q below 0.10.") in _visible(page)
     # Un dominio largo se parte solo después de sus puntos, para no ensanchar la tabla en un teléfono.
     assert '<th scope="row">nobody.<wbr>example <span class="sub">' in page
     # La nota del redondeo va justo bajo la tabla: el titular dice "83% to 13%" y la fila, "−69 pts".
@@ -409,8 +412,8 @@ async def test_sources_retrieved_in_every_baseline_run_share_first_place_on_the_
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     sources = [row for row in _rows(page) if row.split()[0] in DAY1]
     assert len(sources) == 5 and all(" Retrieved in baseline: #1 (tied), in 60 of 60 runs " in row for row in sources)
-    assert ("fluidcrm.io Retrieved in baseline: #1 (tied), in 60 of 60 runs Moves the leader's rate 50% −30 pts "
-            "[−49, −9] pts") in sources
+    assert ("fluidcrm.io Retrieved in baseline: #1 (tied), in 60 of 60 runs Moves the leader's rate q = 0.033 50% "
+            "−30 pts [−49, −9] pts") in sources
     assert ("Of the sources that moved hubspot's rate detectably, fluidcrm.io had the largest effect; it was tied for "
             "#1 by how often Claude retrieved it in the baseline. " + SAME_RETRIEVAL) in _visible(page)
     assert "Spearman" not in page
@@ -432,9 +435,10 @@ async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     assert re.search(r"\byour\b", text, re.I) is None, text
     assert "hubspot's recommendation rate fell from 95% to 0% when g2.com was blocked." in text
     assert ("hubspot's recommendation rate with each source blocked, and the effect: that rate minus hubspot's "
-            "baseline rate, in percentage points, with a 95% interval.") in text
-    assert "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate 0% −95 pts [−99, −79] pts" in (
-        _rows(page))
+            "baseline rate, in percentage points, with a 95% interval. Each label comes with q, the effect's p-value "
+            "adjusted for testing several sources: “Moves the leader's rate” needs q below 0.10.") in text
+    assert ("g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate q < 0.001 0% −95 pts "
+            "[−99, −79] pts") in _rows(page)
     assert ("Placebo arms (domains Claude did not retrieve for this question) changed hubspot's rate by "
             "−95 pts (PL:placebo-a.com) and −95 pts (P16).") in text
     assert ("Of the sources that moved hubspot's rate detectably, g2.com had the largest effect; it was #1 by how "

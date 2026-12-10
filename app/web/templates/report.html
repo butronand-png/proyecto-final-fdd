@@ -55,7 +55,8 @@
         {% for s in report.sources %}{% set no_data = not s.n or s.rate is none %}
         <tr>
           <th scope="row">{{ domain(s.source) }} <span class="sub">{{ retrieval[s.source] }}</span>
-            <span class="verdict verdict-{{ 'none' if no_data else label_classes.get(s.label, 'none') }}">{% if no_data %}no data{% else %}{{ s.label|verdict(study) }}{% endif %}</span></th>
+            <span class="verdict verdict-{{ 'none' if no_data else label_classes.get(s.label, 'none') }}">{% if no_data %}no data{% else %}{{ s.label|verdict(study) }}{% endif %}</span>{% if not no_data and s.q is not none %}
+            <span class="sub">{{ s.q|pvalue("q") }}</span>{% endif %}</th>
           <td class="num">{% if no_data %}no data{% else %}{{ s.rate|pct }}{% endif %}</td>
           <td class="num">{% if s.diff is not none %}{{ s.diff|pts }} <span class="ci">{{ s.diff_lo|pts_interval(s.diff_hi) }}</span>{% else %}no data{% endif %}</td>
         </tr>

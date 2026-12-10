@@ -15,7 +15,7 @@ from fastapi.responses import Response
 from app.extract import AliasMap
 from app.report import LABEL_MOVES, LABEL_POSSIBLE, pct
 from app.web.common import render, runs_csv_response, store_of
-from app.web.formatting import pts, rho
+from app.web.formatting import pts, rho, verdict
 
 report_router = APIRouter(prefix="/r")
 
@@ -145,9 +145,12 @@ def headline(report: dict, subject: str | None = None) -> str:
 
 
 def sources_hint(subject: str | None = None) -> str:
-    """La explicación bajo el título de la tabla de fuentes."""
+    """La explicación bajo el título de la tabla de fuentes, con la q que va bajo cada etiqueta (S4). Con `subject`
+    (modo estudio) la etiqueta se lee "Moves the leader's rate"."""
     return (f"{_whose(subject, start=True)} recommendation rate with each source blocked, and the effect: that rate "
-            f"minus {_whose(subject)} baseline rate, in percentage points, with a 95% interval.")
+            f"minus {_whose(subject)} baseline rate, in percentage points, with a 95% interval. Each label comes with "
+            f"q, the effect's p-value adjusted for testing several sources: “{verdict(LABEL_MOVES, subject is not None)}” "
+            "needs q below 0.10.")
 
 
 def and_list(items: list[str]) -> str:

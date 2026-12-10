@@ -134,7 +134,8 @@ def _report(sources: list[dict], *, placebos: tuple = (), brand: str = "hubspot"
             spearman: float | None = None) -> dict:
     """Un reporte con solo lo que lee la agregación."""
     return {"query": "best crm?", "brand": brand, "brands": [{"brand": brand}] if brands is None else brands,
-            "leader_ties": [], "n_b0": 60, "sources": sources, "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
+            "leader_ties": [], "n_b0": 60, "sources": sources,
+            "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
             "freq_vs_causal": {"spearman": spearman}}
 
 
