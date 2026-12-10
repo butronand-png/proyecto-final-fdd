@@ -45,10 +45,11 @@ def study_view(experiments: list[dict]) -> dict[str, Any]:
     study = aggregate_study([e["report"] for e in experiments])
     dates = sorted(e["report"]["date"] for e in experiments)
     return {
-        "rows": [{**row, "public_token": e["public_token"], "leader": row["brand_display"] + tied_with(
-                     row["leader_ties"]), "top_by_effect_retrieval": retrieval_note(
-                     row["top_by_effect_freq_rank"], row["top_by_effect_freq_tied"], row["top_by_effect_b0_runs"],
-                     row["n_b0"])}
+        "rows": [{**row, "public_token": e["public_token"],
+                  "leader": row["brand_display"] + tied_with(row["leader_ties"]),  # R89
+                  "top_by_effect_retrieval": retrieval_note(row["top_by_effect_freq_rank"],
+                                                            row["top_by_effect_freq_tied"],
+                                                            row["top_by_effect_b0_runs"], row["n_b0"])}
                  for row, e in zip(study["rows"], experiments, strict=True)],
         "n_queries": study["n_queries"],
         "dates": dates[0] if dates[0] == dates[-1] else f"{dates[0]} to {dates[-1]}",

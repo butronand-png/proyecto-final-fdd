@@ -153,10 +153,10 @@ def headline(report: dict, subject: str | None = None) -> str:
 def sources_hint(subject: str | None = None) -> str:
     """La explicación bajo el título de la tabla de fuentes, con la q que va bajo cada etiqueta (S4). Con `subject`
     (modo estudio) la etiqueta se lee "Moves the leader's rate"."""
+    moves = verdict(LABEL_MOVES, subject is not None)
     return (f"{_whose(subject, start=True)} recommendation rate with each source blocked, and the effect: that rate "
             f"minus {_whose(subject)} baseline rate, in percentage points, with a 95% interval. Each label comes with "
-            f"q, the effect's p-value adjusted for testing several sources: “{verdict(LABEL_MOVES, subject is not None)}” "
-            "needs q below 0.10.")
+            f"q, the effect's p-value adjusted for testing several sources: “{moves}” needs q below 0.10.")
 
 
 def and_list(items: list[str]) -> str:
