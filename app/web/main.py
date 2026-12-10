@@ -120,7 +120,8 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
     app.add_exception_handler(Exception, _server_error)
     app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 
-    @app.get("/healthz")
+    # También HEAD: un monitor de disponibilidad o `curl -I` lo usan, y un 405 parecería una caída.
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
     def healthz() -> dict[str, bool]:
         return {"ok": True}
 

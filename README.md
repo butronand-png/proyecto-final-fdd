@@ -161,7 +161,7 @@ These steps need a server and a domain.
    docker compose exec web python -m scripts.import_reports data/study/reports.json
    ```
 
-7. **Check it:** `curl -fsS https://<your domain>/healthz` prints `{"ok":true}`. Use a GET: the app answers `HEAD` requests with 405, so `curl -I` reports 405 even when everything works. `curl -sS -o /dev/null -D - https://<your domain>/` shows the response headers, including the ones Caddy adds. Then open the landing page, `/study` and one report in a browser.
+7. **Check it:** `curl -fsS https://<your domain>/healthz` prints `{"ok":true}`. `curl -sS -o /dev/null -D - https://<your domain>/` shows the response headers, including the ones Caddy adds. Then open the landing page, `/study` and one report in a browser.
 8. **Cron:** add the backup and the purge below.
 
 To update: `git pull`, then `docker compose --profile prod up -d --build`.
