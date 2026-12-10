@@ -57,7 +57,7 @@ def test_from_day1_rewrites_the_file_without_touching_the_db(tmp_path, monkeypat
     monkeypatch.setattr(seed_mod.Store, "open", boom)
     assert seed_mod.main(["--from-day1", str(src), "--file", str(out)]) == 0
     assert out.read_text(encoding="utf-8") == "g2.com\nzapier.com\n"
-    assert "2" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"Wrote 2 domains to {out}\n"  # la línea entera: la ruta temporal trae dígitos
 
 
 @pytest.mark.db
