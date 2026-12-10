@@ -121,6 +121,20 @@ def test_web_trusts_forwarded_for_because_only_caddy_reaches_it():
             assert all(str(port).startswith("127.0.0.1:") for port in service.get("ports", [])), name
 
 
+def test_web_gets_no_api_key_because_only_the_worker_calls_the_api():
+    """P4: web es el contenedor que da a internet, y nada en él usa la llave: las corridas las hace el worker y los
+    scripts pagados corren en tu máquina. `environment:` gana sobre `env_file`, así que la llave del .env no le llega."""
+    services = _compose()["services"]
+    assert services["web"]["environment"]["ANTHROPIC_API_KEY"] == ""
+    assert "ANTHROPIC_API_KEY" not in services["worker"]["environment"]  # el worker sí la toma del .env
+    web_code = [ROOT / "app" / "queue.py", ROOT / "app" / "demo.py", *(ROOT / "app" / "web").rglob("*.py")]
+    for path in web_code:
+        text = path.read_text(encoding="utf-8")
+        assert not [name for name in ("anthropic_api_key", "make_engine", "make_extractor") if name in text], path
+    notes = _readme().split("### Security notes", 1)[1].split("\n## ", 1)[0]
+    assert "`ANTHROPIC_API_KEY: \"\"`" in notes and "Only the worker gets the key" in notes
+
+
 def test_caddy_runs_only_with_the_prod_profile():
     compose = _compose()
     caddy = compose["services"]["caddy"]

@@ -49,6 +49,8 @@ services:
       # because only Caddy (inside this network) and 127.0.0.1 reach this port, and Caddy replaces any
       # X-Forwarded-For a client sends. Revisit it before publishing the port or putting a CDN in front.
       FORWARDED_ALLOW_IPS: "*"
+      # This container faces the internet and never calls the API: only the worker gets the key from .env.
+      ANTHROPIC_API_KEY: ""
     depends_on:
       db:
         condition: service_healthy
