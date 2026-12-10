@@ -74,6 +74,11 @@ def _as_query(sql: str) -> str:
     return re.sub(r":'(\w+)'", r"%(\1)s", sql)
 
 
+def _failed(script: str, code: int) -> re.Pattern[str]:
+    """La línea que deja un script de cron al fallar (O2): fecha y hora en UTC, el script y su código de salida."""
+    return re.compile(rf"\d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d UTC: {script} FAILED \(exit {code}\)\n")
+
+
 def _aged(path: Path, minutes: float) -> Path:
     path.write_bytes(b"an older backup")
     then = time.time() - minutes * 60
@@ -227,7 +232,7 @@ def test_backup_writes_todays_dump_gzipped_and_readable_only_by_its_owner(tmp_pa
     assert backup.name == f"app-{date.today():%Y-%m-%d}.sql.gz"
     assert gzip.decompress(backup.read_bytes()).decode() == dump
     assert backup.stat().st_mode & 0o777 == 0o600  # el volcado lleva los correos de la lista de espera
-    assert str(backup) in result.stdout
+    assert str(backup) in result.stdout and "FAILED" not in result.stdout + result.stderr
 
 
 def test_backup_deletes_the_backups_older_than_seven_days_and_nothing_else(tmp_path, run_script):
@@ -257,6 +262,29 @@ def test_a_failed_dump_leaves_no_backup_but_still_prunes_the_old_ones(tmp_path, 
                            backup_dir=backups)
     assert result.returncode != 0
     assert [p.name for p in backups.iterdir()] == ["app-six-days-ago.sql.gz"]
+
+
+def test_a_dump_killed_without_a_message_writes_a_dated_failed_line_and_still_prunes(tmp_path, run_script):
+    """O2: el OOM killer o un reinicio matan pg_dump, `docker compose exec` sale con 137 sin imprimir nada y set -e
+    detiene el script. Antes, el log de cron se quedaba vacío y la poda borraba igual el respaldo más viejo: 7 noches
+    así no dejaban ninguno sin que el log lo dijera. Ahora la trampa EXIT escribe una línea FAILED con la fecha."""
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    _aged(backups / "app-eight-days-ago.sql.gz", 8 * DAY_MIN)
+    _aged(backups / "app-six-days-ago.sql.gz", 6 * DAY_MIN)
+    result, calls = run_script("backup.sh", exit_code=137, backup_dir=backups)
+    assert calls  # docker corrió y murió sin mensaje
+    assert result.returncode == 137
+    assert result.stdout == "" and _failed("backup", 137).fullmatch(result.stderr), result.stderr
+    assert [p.name for p in backups.iterdir()] == ["app-six-days-ago.sql.gz"]  # la poda corrió; ningún temporal
+
+
+def test_a_backup_that_fails_before_the_dump_also_writes_the_failed_line(tmp_path, run_script):
+    """La trampa va al principio: un directorio de respaldos inservible también deja su línea, y docker no corre."""
+    (tmp_path / "not-a-directory").write_text("a file")
+    result, calls = run_script("backup.sh", backup_dir=tmp_path / "not-a-directory" / "backups")
+    assert result.returncode != 0 and calls == []
+    assert _failed("backup", result.returncode).fullmatch(result.stderr.splitlines(keepends=True)[-1]), result.stderr
 
 
 def test_backup_deletes_the_temp_files_a_killed_dump_left_behind(tmp_path, run_script):
@@ -291,12 +319,19 @@ def test_purge_runs_psql_and_prints_how_many_rows_it_deleted(run_script):
     assert result.returncode == 0, result.stderr
     assert calls == ["compose", "exec", "-T", "db", "psql", "-U", "app", "app", "-v", "ON_ERROR_STOP=1", "-c",
                      "DELETE FROM waitlist WHERE consent_at < now() - interval '12 months'"]
-    assert "deleted 3 waitlist entries" in result.stdout
+    assert "deleted 3 waitlist entries" in result.stdout and "FAILED" not in result.stdout + result.stderr
 
 
 def test_purge_fails_loudly_when_psql_fails(run_script):
     result, _ = run_script("purge_waitlist.sh", exit_code=1)
     assert result.returncode != 0 and "deleted" not in result.stdout
+
+
+def test_a_purge_killed_without_a_message_writes_a_dated_failed_line(run_script):
+    """O2, como en backup.sh: una purga que muere sin mensaje (exit 137) deja su línea FAILED en el log de cron."""
+    result, calls = run_script("purge_waitlist.sh", exit_code=137)
+    assert calls and result.returncode == 137
+    assert result.stdout == "" and _failed("purge", 137).fullmatch(result.stderr), result.stderr
 
 
 @pytest.mark.db
@@ -482,6 +517,21 @@ def test_readme_tells_to_run_every_script_that_writes_files_on_your_machine():
                        "labeling_kit"}
     sentence = _readme().split("Run the ones that write files into the repository (", 1)[1].split(")", 1)[0]
     assert sorted(re.findall(r"`(\w+)", sentence)) == sorted(writers)
+
+
+def test_readme_says_that_failed_nights_write_a_line_and_use_up_the_backups():
+    """O2: una noche fallida escribe su línea FAILED (también si el volcado muere sin mensaje), y la poda corre igual,
+    así que 7 noches fallidas seguidas no dejan ningún respaldo: hay que leer el log."""
+    section = _readme().split("### Backups and the waitlist purge", 1)[1].split("\nTo restore a backup", 1)[0]
+    assert "is recorded in `/var/log/app-backup.log`" not in section and "keeps the old ones" not in section
+    for needle in (
+        "When the purge fails, it writes a dated `purge FAILED (exit N)` line to `/var/log/app-purge.log`.",
+        "A failed night leaves no new backup and writes a dated `backup FAILED (exit N)` line to "
+        "`/var/log/app-backup.log`, even when the dump is killed without a message.",
+        "Failed nights still use up the backups: after 7 failed nights in a row, none is left.",
+        "`grep FAILED /var/log/app-backup.log /var/log/app-purge.log`",
+    ):
+        assert needle in section, needle
 
 
 def test_readme_warns_that_the_tests_drop_the_schema_of_their_database():

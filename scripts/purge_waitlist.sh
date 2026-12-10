@@ -4,6 +4,17 @@
 # README):
 #   30 2 * * * /path/to/repo/scripts/purge_waitlist.sh >> /var/log/app-purge.log 2>&1
 set -euo pipefail
+
+# Every exit with a non-zero status writes a dated FAILED line to the log, even a silent one (psql or docker killed
+# without a message, exit 137).
+on_exit() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "$(date -u '+%F %T') UTC: purge FAILED (exit $status)" >&2
+  fi
+}
+trap on_exit EXIT
+
 cd "$(dirname "$0")/.."  # docker compose needs the repo's compose.yaml and .env
 
 # psql prints the command tag, "DELETE <rows>". With ON_ERROR_STOP it exits non-zero if the statement fails, and

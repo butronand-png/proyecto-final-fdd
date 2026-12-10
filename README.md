@@ -177,9 +177,9 @@ Add both lines to root's crontab (`sudo crontab -e`), with the repository's real
 0 3 * * * /path/to/repo/scripts/backup.sh >> /var/log/app-backup.log 2>&1
 ```
 
-- The purge runs first, so the night's backup no longer holds the expired entries.
-- `backup.sh` writes the dump to a temporary file and renames it only when `pg_dump` and `gzip` both succeed. A failed night leaves no backup, keeps the old ones and is recorded in `/var/log/app-backup.log`. Each backup is readable only by its owner, because it holds the waitlist's emails.
-- It deletes the backups older than 7 days, as the privacy notice promises, before it takes the dump, so the deletion also happens on a night when the dump fails. It also deletes leftover `.app-backup.*` temporary files older than a day: a dump killed with `kill -9` leaves one, and it holds emails. These backups live on the same server, so they protect against mistakes, not against losing the server. A copy kept anywhere else must also be deleted after 7 days.
+- The purge runs first, so the night's backup no longer holds the expired entries. When the purge fails, it writes a dated `purge FAILED (exit N)` line to `/var/log/app-purge.log`.
+- `backup.sh` writes the dump to a temporary file and renames it only when `pg_dump` and `gzip` both succeed. A failed night leaves no new backup and writes a dated `backup FAILED (exit N)` line to `/var/log/app-backup.log`, even when the dump is killed without a message. Each backup is readable only by its owner, because it holds the waitlist's emails.
+- It deletes the backups older than 7 days, as the privacy notice promises, before it takes the dump, so the deletion also happens on a night when the dump fails. Failed nights still use up the backups: after 7 failed nights in a row, none is left. Check both logs every few days with `grep FAILED /var/log/app-backup.log /var/log/app-purge.log`. It also deletes leftover `.app-backup.*` temporary files older than a day: a dump killed with `kill -9` leaves one, and it holds emails. These backups live on the same server, so they protect against mistakes, not against losing the server. A copy kept anywhere else must also be deleted after 7 days.
 
 To restore a backup (this replaces everything in the database):
 
