@@ -96,20 +96,35 @@ class FakeEngine:
 
 B0_URLS = ["https://www.g2.com/categories/crm", "https://g2.com/categories/email", "https://g2.com/products/x",
            "https://zapier.com/p/1", "https://hubspot.com/"]
+# Como el día 1: cada dominio aparece en todas las corridas, pero con una sola URL.
+SINGLE_URL = ["https://amworldgroup.com/software/best/crm", "https://www.hubspot.com/crm/agencies",
+              "https://blog.salesflare.com/best-crm", "https://g2.com/"]
+
+
+def _arms(engine):
+    return [r.arm_code for r in engine.requests]
 
 
 async def test_probe_clean_case():
-    engine = FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr("https://g2.com/products/x", "https://capterra.com/p/1"))
+    pb_urls = ["https://www.g2.com/products/x", "https://capterra.com/p/1"]
+    engine = FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr(*pb_urls))
     out = await run_probe(engine, Q1, n=4)
-    entries = tuple(block_entries(Source("g2.com", "categories")))
     pb = [r for r in engine.requests if r.arm_code == "PB"]
-    assert len(pb) == 4 and all(r.blocked == entries and r.query == Q1 for r in pb)
-    assert sorted(r.idx for r in pb) == [0, 1, 2, 3]
-    assert len([r for r in engine.requests if r.arm_code == "B0"]) == 4
+    assert len(pb) == 4 and all(r.blocked == tuple(block_entries(Source("g2.com", "categories"))) for r in pb)
+    assert all(r.query == Q1 for r in pb) and sorted(r.idx for r in pb) == [0, 1, 2, 3]
+    assert _arms(engine).count("B0") == 4
+    runs = out.pop("runs")
     assert out == {
-        "query": Q1, "entry": "g2.com/categories", "domain": "g2.com", "prefix": "categories", "n_per_arm": 4,
-        "failed": 0, "errors": [], "leak_rate": 0.0, "same_domain_other_paths_seen": True, "works": True,
+        "query": Q1, "entry": "g2.com/categories", "domain": "g2.com", "host": "g2.com", "prefix": "categories",
+        "b0_entry_runs": 4, "n_per_arm": 4, "failed": 0, "errors": [], "leak_rate": 0.0,
+        "same_domain_other_paths_seen": True, "works": True, "verdict": "works",
+        "reason": "leak rate 0.0% (at most 2%) and other paths on g2.com still seen; "
+                  "the entry was in 4 of 4 B0 runs",
         "cost_usd": pytest.approx(0.08)}
+    # Evidencia por corrida, en orden: en B0 `leaked` dice si la entrada aparecía.
+    assert [(r["arm"], r["idx"]) for r in runs] == [("B0", i) for i in range(4)] + [("PB", i) for i in range(4)]
+    assert runs[0] == {"arm": "B0", "idx": 0, "ok": True, "urls": B0_URLS, "leaked": True, "error": None}
+    assert runs[4] == {"arm": "PB", "idx": 0, "ok": True, "urls": pb_urls, "leaked": False, "error": None}
 
 
 async def test_probe_leak_case():
@@ -117,44 +132,105 @@ async def test_probe_leak_case():
         return _rr("https://g2.com/categories/crm", "https://g2.com/products/x") if i == 0 else _rr("https://g2.com/products/x")
 
     out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), pb), Q1, n=4)
-    assert out["leak_rate"] == 0.25 and out["same_domain_other_paths_seen"] is True and out["works"] is False
+    assert out["leak_rate"] == 0.25 and out["same_domain_other_paths_seen"] is True
+    assert out["works"] is False and out["verdict"] == "does_not_work"
+    assert out["reason"] == "leak rate 25.0% is above 2%; the entry was in 4 of 4 B0 runs"
+    assert [r["leaked"] for r in out["runs"] if r["arm"] == "PB"] == [True, False, False, False]
 
 
 async def test_probe_no_other_paths_means_it_does_not_work():
     out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr("https://capterra.com/p/1")), Q1, n=3)
-    assert out["leak_rate"] == 0.0 and out["same_domain_other_paths_seen"] is False and out["works"] is False
+    assert out["leak_rate"] == 0.0 and out["same_domain_other_paths_seen"] is False
+    assert out["works"] is False and out["verdict"] == "does_not_work"
+    assert out["reason"] == ("no other path on g2.com seen in the blocked runs (other paths of that host were in "
+                             "3 of 3 B0 runs); the entry was in 3 of 3 B0 runs")
 
 
-async def test_probe_domain_choice_counts_once_per_run_and_breaks_ties_alphabetically():
-    # g2.com aparece 3 veces en una sola corrida; a.com y b.com en 2 corridas cada una -> gana a.com (alfabético).
+async def test_probe_without_a_qualifying_domain_is_inconclusive_and_runs_no_blocked_half():
+    engine = FakeEngine(lambda i: _rr(*SINGLE_URL), lambda i: _rr())
+    out = await run_probe(engine, Q1, n=3)
+    assert _arms(engine) == ["B0"] * 3  # la mitad bloqueada no se corre: no se gasta más
+    assert out["verdict"] == "inconclusive" and out["works"] is None
+    assert (out["entry"], out["domain"], out["host"], out["prefix"], out["b0_entry_runs"]) == (None,) * 5
+    assert out["leak_rate"] is None and out["same_domain_other_paths_seen"] is None
+    assert out["reason"] == ("no domain in the B0 results shows 2 different paths on the same host; "
+                             "choose an entry with --entry HOST/PREFIX")
+    assert out["cost_usd"] == pytest.approx(0.03) and all(r["leaked"] is None for r in out["runs"])
+
+
+async def test_probe_prefers_a_qualifying_domain_over_a_more_frequent_single_url_one():
+    def b0(i):
+        urls = ["https://top.com/only/page"]  # en todas las corridas, siempre la misma URL
+        if i < 2:
+            urls += ["https://blog.x.com/guides/1", "https://blog.x.com/news/1"]
+        return _rr(*urls)
+
+    engine = FakeEngine(b0, lambda i: _rr("https://blog.x.com/news/2"))
+    out = await run_probe(engine, Q1, n=3)
+    assert (out["domain"], out["host"], out["prefix"], out["entry"]) == ("x.com", "blog.x.com", "guides",
+                                                                          "blog.x.com/guides")
+    assert {r.blocked for r in engine.requests if r.arm_code == "PB"} == {("blog.x.com/guides",)}
+    assert out["b0_entry_runs"] == 2 and out["verdict"] == "works"
+
+
+async def test_probe_needs_two_paths_on_the_same_host():
+    # x.com es más frecuente y tiene dos rutas, pero en hosts distintos: bloquear una no deja otra que ver
+    # en ese host. y.com tiene dos en el mismo host.
+    def b0(i):
+        urls = ["https://x.com/a/1", "https://blog.x.com/b/1"]
+        return _rr(*urls, "https://y.com/c/1", "https://y.com/d/1") if i == 0 else _rr(*urls)
+
+    out = await run_probe(FakeEngine(b0, lambda i: _rr("https://y.com/d/2")), Q1, n=2)
+    assert out["entry"] == "y.com/c" and out["b0_entry_runs"] == 1
+
+
+async def test_probe_domain_and_prefix_count_once_per_run_and_break_ties_alphabetically():
+    # g2.com: muchas URLs en una sola corrida; a.com y b.com en 2 corridas cada una -> gana a.com (alfabético).
+    # Dentro de a.com, docs aparece 3 veces pero en 1 corrida y blog en 2 corridas -> gana blog.
     def b0(i):
         if i == 0:
-            return _rr("https://g2.com/x/1", "https://g2.com/x/2", "https://g2.com/x/3", "https://a.com/docs/1")
+            return _rr("https://g2.com/x/1", "https://g2.com/x/2", "https://g2.com/y/1", "https://a.com/docs/1",
+                       "https://a.com/docs/2", "https://a.com/docs/3", "https://a.com/blog/1")
         if i == 1:
-            return _rr("https://b.com/blog/1", "https://a.com/docs/2")
+            return _rr("https://b.com/blog/1", "https://b.com/news/1", "https://a.com/blog/2")
         return _rr("https://b.com/blog/2")
 
-    engine = FakeEngine(b0, lambda i: _rr("https://a.com/other"))
-    out = await run_probe(engine, Q1, n=3)
-    assert out["domain"] == "a.com" and out["prefix"] == "docs"
-    assert out["entry"] == "a.com/docs"
+    out = await run_probe(FakeEngine(b0, lambda i: _rr("https://a.com/docs/4")), Q1, n=3)
+    assert (out["domain"], out["prefix"], out["entry"]) == ("a.com", "blog", "a.com/blog")
 
 
 async def test_probe_prefix_uses_host_without_www_and_breaks_ties_alphabetically():
     b0 = lambda i: _rr("https://www.g2.com/zeta/1", "https://g2.com/alpha/1", "https://g2.com/", "https://g2.com")  # noqa: E731
     out = await run_probe(FakeEngine(b0, lambda i: _rr("https://g2.com/zeta/2")), Q1, n=2)
-    assert out["prefix"] == "alpha" and out["entry"] == "g2.com/alpha"
+    assert out["prefix"] == "alpha" and out["entry"] == "g2.com/alpha" and out["host"] == "g2.com"
 
 
 async def test_probe_skips_domains_without_paths():
-    b0 = lambda i: _rr("https://g2.com/", "https://g2.com", "https://g2.com/", "https://zapier.com/apps/crm")  # noqa: E731
+    b0 = lambda i: _rr("https://g2.com/", "https://g2.com", "https://zapier.com/apps/crm", "https://zapier.com/blog/x")  # noqa: E731
     out = await run_probe(FakeEngine(b0, lambda i: _rr("https://g2.com/")), Q1, n=2)
     assert out["domain"] == "zapier.com" and out["entry"] == "zapier.com/apps"
 
 
-async def test_probe_raises_when_no_domain_has_a_path():
-    with pytest.raises(RuntimeError, match="path"):
-        await run_probe(FakeEngine(lambda i: _rr("https://g2.com/", "https://capterra.com"), lambda i: _rr()), Q1, n=2)
+async def test_probe_other_paths_count_only_on_the_blocked_host():
+    b0 = lambda i: _rr("https://blog.x.com/guides/1", "https://blog.x.com/news/1", "https://www.x.com/pricing")  # noqa: E731
+    # Si la API bloqueara todo blog.x.com, las páginas de www.x.com seguirían apareciendo: no prueban nada.
+    out = await run_probe(FakeEngine(b0, lambda i: _rr("https://www.x.com/pricing", "https://x.com/blog/2")), Q1, n=2)
+    assert out["entry"] == "blog.x.com/guides" and out["leak_rate"] == 0.0
+    assert out["same_domain_other_paths_seen"] is False and out["verdict"] == "does_not_work"
+    out = await run_probe(FakeEngine(b0, lambda i: _rr("https://blog.x.com/news/2")), Q1, n=2)
+    assert out["same_domain_other_paths_seen"] is True and out["verdict"] == "works"
+
+
+async def test_probe_needs_80_percent_of_blocked_runs_ok_for_a_verdict():
+    def pb(fails):
+        return lambda i: RuntimeError("529 overloaded") if i < fails else _rr("https://g2.com/products/x")
+
+    out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), pb(2)), Q1, n=5)  # 3 de 5 = 60 %
+    assert out["verdict"] == "inconclusive" and out["works"] is None
+    assert out["reason"] == "only 3 of 5 blocked runs succeeded; a verdict needs at least 80%"
+    assert out["leak_rate"] == 0.0 and out["same_domain_other_paths_seen"] is True  # la evidencia se guarda igual
+    out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), pb(1)), Q1, n=5)  # 4 de 5 = 80 %
+    assert out["verdict"] == "works" and out["works"] is True
 
 
 async def test_probe_counts_failed_runs_and_uses_successful_ones_only():
@@ -171,15 +247,20 @@ async def test_probe_counts_failed_runs_and_uses_successful_ones_only():
     assert out["errors"] == [{"arm": "B0", "idx": 1, "error": "RuntimeError: boom"},
                              {"arm": "PB", "idx": 0, "error": "RuntimeError: boom"},
                              {"arm": "PB", "idx": 1, "error": "RuntimeError: boom"}]
+    assert out["runs"][1] == {"arm": "B0", "idx": 1, "ok": False, "urls": None, "leaked": None,
+                              "error": "RuntimeError: boom"}
     assert out["leak_rate"] == 0.5  # 1 de las 2 corridas bloqueadas buenas
+    assert out["b0_entry_runs"] == 3 and out["verdict"] == "inconclusive"  # 2 de 4 corridas bloqueadas ok
 
 
-async def test_probe_every_blocked_run_failing_still_reports_errors_and_never_works():
+async def test_probe_every_blocked_run_failing_is_inconclusive():
     def pb(i):
         return ValueError(f"400 invalid blocked_domains {i}")
 
     out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), pb), Q1, n=3)
-    assert out["works"] is False and out["leak_rate"] is None and out["failed"] == 3
+    assert out["verdict"] == "inconclusive" and out["works"] is None and out["leak_rate"] is None
+    assert out["same_domain_other_paths_seen"] is None and out["failed"] == 3
+    assert out["reason"] == "every blocked run failed (3 of 3); cannot measure leaks"
     assert out["errors"][0] == {"arm": "PB", "idx": 0, "error": "ValueError: 400 invalid blocked_domains 0"}
     assert out["cost_usd"] == pytest.approx(0.03)
 
@@ -192,21 +273,23 @@ async def test_probe_does_not_count_failed_partial_cost_as_ok():
     assert out["cost_usd"] == pytest.approx(0.02 + 0.01 + 0.5)
 
 
-def test_probe_main_all_blocked_failures_writes_json_and_exits_1(monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(probe_mod, "get_settings", lambda: Settings(_env_file=None, engine_mode="replay"))
-    monkeypatch.setattr(probe_mod, "make_engine",
-                        lambda s: FakeEngine(lambda i: _rr(*B0_URLS), lambda i: RuntimeError("429 rate limited")))
-    out = tmp_path / "p.json"
-    assert probe_mod.main(["--yes-spend", "--n", "2", "--out", str(out)]) == 1
-    data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["works"] is False and data["leak_rate"] is None
-    assert [e["error"] for e in data["errors"]] == ["RuntimeError: 429 rate limited"] * 2
-    assert "429 rate limited" in capsys.readouterr().out
+async def test_probe_every_b0_run_failing_is_inconclusive_without_blocked_runs():
+    engine = FakeEngine(lambda i: RuntimeError("401 invalid x-api-key"), lambda i: _rr())
+    out = await run_probe(engine, Q1, n=3)
+    assert _arms(engine) == ["B0"] * 3
+    assert out["verdict"] == "inconclusive" and out["works"] is None and out["failed"] == 3
+    assert out["reason"] == "every B0 run failed (3 of 3); nothing was blocked"
+    assert out["errors"][0] == {"arm": "B0", "idx": 0, "error": "RuntimeError: 401 invalid x-api-key"}
+    # Con --entry tampoco: si B0 no funciona, la mitad bloqueada solo gastaría.
+    engine = FakeEngine(lambda i: RuntimeError("401 invalid x-api-key"), lambda i: _rr())
+    out = await run_probe(engine, Q1, n=2, entry=Source("g2.com", "categories"))
+    assert _arms(engine) == ["B0"] * 2 and out["verdict"] == "inconclusive"
 
 
-async def test_probe_raises_when_every_b0_run_fails():
-    with pytest.raises(RuntimeError, match="B0.*x"):
-        await run_probe(FakeEngine(lambda i: RuntimeError("x"), lambda i: _rr()), Q1, n=3)
+async def test_probe_rejects_n_out_of_range():
+    for n in (0, 21):
+        with pytest.raises(ValueError, match="between 1 and 20"):
+            await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr()), Q1, n=n)
 
 
 async def test_probe_limits_concurrency_to_five():
@@ -225,6 +308,16 @@ async def test_probe_limits_concurrency_to_five():
     assert 1 < peak <= 5
 
 
+def _fake_probe_env(monkeypatch, engine, seen=None):
+    def fake_make(s):
+        if seen is not None:
+            seen["mode"] = s.engine_mode
+        return engine
+
+    monkeypatch.setattr(probe_mod, "get_settings", lambda: Settings(_env_file=None, engine_mode="replay"))
+    monkeypatch.setattr(probe_mod, "make_engine", fake_make)
+
+
 def test_probe_main_without_yes_spend_prints_the_plan(monkeypatch, capsys, tmp_path):
     def boom(*a, **k):
         raise AssertionError("no engine and no settings without --yes-spend")
@@ -238,12 +331,12 @@ def test_probe_main_without_yes_spend_prints_the_plan(monkeypatch, capsys, tmp_p
     assert not (tmp_path / "p.json").exists()
 
 
-def test_probe_main_with_yes_spend_writes_json(monkeypatch, capsys, tmp_path):
+def test_probe_main_with_yes_spend_prints_the_estimate_first_and_writes_json(monkeypatch, capsys, tmp_path):
     settings = Settings(_env_file=None, engine_mode="replay")
     seen = {}
 
     def fake_make(s):
-        seen["mode"] = s.engine_mode
+        seen["mode"], seen["printed"] = s.engine_mode, capsys.readouterr().out
         return FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr("https://g2.com/products/x"))
 
     monkeypatch.setattr(probe_mod, "get_settings", lambda: settings)
@@ -251,9 +344,78 @@ def test_probe_main_with_yes_spend_writes_json(monkeypatch, capsys, tmp_path):
     out = tmp_path / "sub" / "dir" / "p.json"
     assert probe_mod.main(["--yes-spend", "--n", "3", "--out", str(out)]) == 0
     assert seen["mode"] == "live"
+    # El estimado se imprime antes de crear el motor, también con --yes-spend.
+    assert "6 runs" in seen["printed"] and f"Estimated cost: {6 * COST_RUN_SEARCH:.2f} USD." in seen["printed"]
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["works"] is True and data["n_per_arm"] == 3 and data["entry"] == "g2.com/categories"
-    assert "works" in capsys.readouterr().out.lower()
+    assert data["works"] is True and data["verdict"] == "works" and data["n_per_arm"] == 3
+    assert data["entry"] == "g2.com/categories" and len(data["runs"]) == 6
+    assert "Path blocking WORKS" in capsys.readouterr().out
+
+
+def test_probe_main_all_blocked_failures_writes_json_and_exits_1(monkeypatch, capsys, tmp_path):
+    b0 = lambda i: RuntimeError("500 server") if i == 1 else _rr(*B0_URLS)  # noqa: E731
+    _fake_probe_env(monkeypatch, FakeEngine(b0, lambda i: RuntimeError("429 rate limited")))
+    out = tmp_path / "p.json"
+    assert probe_mod.main(["--yes-spend", "--n", "2", "--out", str(out)]) == 1
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["verdict"] == "inconclusive" and data["works"] is None and data["leak_rate"] is None
+    assert [e["error"] for e in data["errors"]] == ["RuntimeError: 500 server"] + ["RuntimeError: 429 rate limited"] * 2
+    lines = capsys.readouterr().out.splitlines()
+    assert "  failed PB#0: RuntimeError: 429 rate limited" in lines
+    # 3 corridas fallaron, pero el mensaje cuenta solo las bloqueadas.
+    assert (f"Inconclusive: every blocked run failed (2 of 2); cannot measure leaks. Cost 0.0100 USD. "
+            f"Written to {out}") in lines
+
+
+def test_probe_main_without_a_qualifying_domain_writes_json_and_exits_1(monkeypatch, capsys, tmp_path):
+    engine = FakeEngine(lambda i: _rr(*SINGLE_URL), lambda i: _rr())
+    _fake_probe_env(monkeypatch, engine)
+    out = tmp_path / "p.json"
+    assert probe_mod.main(["--yes-spend", "--n", "2", "--out", str(out)]) == 1
+    assert _arms(engine) == ["B0", "B0"]
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["verdict"] == "inconclusive" and data["works"] is None and data["entry"] is None
+    assert "Inconclusive: no domain in the B0 results shows 2 different paths" in capsys.readouterr().out
+
+
+def test_probe_main_entry_overrides_the_choice(monkeypatch, capsys, tmp_path):
+    engine = FakeEngine(lambda i: _rr(*SINGLE_URL, "https://blog.x.com/guides/1"),
+                        lambda i: _rr("https://blog.x.com/news/1"))
+    _fake_probe_env(monkeypatch, engine)
+    out = tmp_path / "p.json"
+    argv = ["--yes-spend", "--n", "2", "--entry", "https://www.Blog.X.com/guides/", "--out", str(out)]
+    assert probe_mod.main(argv) == 0
+    assert "blocking blog.x.com/guides" in capsys.readouterr().out
+    assert {r.blocked for r in engine.requests if r.arm_code == "PB"} == {("blog.x.com/guides",)}
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert (data["entry"], data["domain"], data["host"], data["prefix"], data["b0_entry_runs"], data["verdict"]) == (
+        "blog.x.com/guides", "x.com", "blog.x.com", "guides", 2, "works")
+
+
+def _no_probe(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("nothing may run")
+
+    monkeypatch.setattr(probe_mod, "make_engine", boom)
+    monkeypatch.setattr(probe_mod, "get_settings", boom)
+
+
+@pytest.mark.parametrize("n", ["0", "21", "-1", "ten"])
+def test_probe_main_rejects_n_out_of_range(monkeypatch, capsys, n):
+    _no_probe(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        probe_mod.main(["--yes-spend", "--n", n])
+    assert e.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "argument --n" in captured.err  # ni el plan: argparse falla antes
+
+
+@pytest.mark.parametrize("entry, message", [("g2.com", "has no path"), ("not a domain/x", "Invalid source")])
+def test_probe_main_rejects_a_bad_entry(monkeypatch, capsys, entry, message):
+    _no_probe(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        probe_mod.main(["--yes-spend", "--entry", entry])
+    assert e.value.code == 2 and message in capsys.readouterr().err
 
 
 # --- launch ---
