@@ -22,11 +22,12 @@ def _result(text: str, cost: float = 0.0152) -> RunResult:
 
 
 async def test_export_replay_roundtrip(store, exp, tmp_path):
-    await store.ensure_arms(exp, baseline_arms(3, 0)[:1])
+    await store.ensure_arms(exp, baseline_arms(3, 1))  # la corrida de SB queda pendiente: no se exporta
     brands = [{"brand": "monday", "label": "recommended"}]
     await store.finish_run(f"{exp}|B0|0", _result("primera ñandú"), brands, 0.0004)
     await store.finish_run(f"{exp}|B0|1", _result("segunda"), [{"brand": "hubspot", "label": "conditional"}], 0.0)
     await store.fail_run(f"{exp}|B0|2", "boom", 0.01)
+    await store.add_notes(exp, ["nota"])
     await store.set_status(exp, "done")
     out = tmp_path / "demo.jsonl"
 
@@ -49,9 +50,14 @@ async def test_export_replay_roundtrip(store, exp, tmp_path):
     # la corrida fallida no se exportó: el idx 2 da vuelta a la primera grabación (módulo 2)
     assert (await engine.run(RunRequest("best crm?", "B0", 2))).text == "primera ñandú"
 
+    # demo.json: las entradas, los brazos tal como se crearon (B0 y SB incluidos) y las notas.
     assert json.loads((tmp_path / "demo.json").read_text(encoding="utf-8")) == {
         "query": "best crm?", "brand": "monday", "brand_aliases": ["monday.com"],
-        "competitors": ["HubSpot"], "sources": ["g2.com"]}
+        "competitors": ["HubSpot"], "sources": ["g2.com"],
+        "arms": [{"code": "B0", "kind": "baseline", "blocked": [], "target": None, "dose": 0, "search": True, "n": 3},
+                 {"code": "SB", "kind": "no_search", "blocked": [], "target": None, "dose": None, "search": False,
+                  "n": 1}],
+        "notes": ["nota"]}
 
 
 async def test_export_replay_survives_unicode_line_separators(store, exp, tmp_path):
@@ -169,3 +175,10 @@ async def test_export_replay_main_writes_both_files(store, exp, tmp_path, monkey
     assert capsys.readouterr().out == f"Wrote 2 runs to {out} and the inputs to {out.with_name('demo.json')}\n"
     assert sorted(p.name for p in out.parent.iterdir()) == ["demo.json", "demo.jsonl"]
     assert {p.stat().st_mode & 0o777 for p in out.parent.iterdir()} == {0o644}
+
+
+async def test_export_replay_writes_demo_json_next_to_any_jsonl(store, exp, tmp_path):
+    await _two_ok_runs(store, exp)
+    assert await export_replay(store, exp, tmp_path / "recording.jsonl") == 2
+    # Siempre `demo.json`: es el nombre que busca app.demo.demo_path junto al archivo de replay.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["demo.json", "recording.jsonl"]

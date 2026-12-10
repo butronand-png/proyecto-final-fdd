@@ -274,11 +274,13 @@ def _inputs(settings, **over):
 
 
 @pytest.mark.db
-async def test_launch_creates_and_enqueues(store):
-    settings = Settings(_env_file=None, engine_mode="replay", engine_model="mdl", search_tool_version="tv")
+async def test_launch_creates_and_enqueues(store, tmp_path):
+    settings = Settings(_env_file=None, engine_mode="replay", engine_model="mdl", search_tool_version="tv",
+                        replay_path=str(tmp_path / "demo.jsonl"))  # sin demo.json: los brazos los calcula el pipeline
     inputs = _inputs(settings)
     queue = FakeQueue()
-    exp_id, url = await launch(store=store, queue=queue, settings=settings, inputs=inputs, base_url="http://x:8000")
+    exp_id, url, recorded = await launch(store=store, queue=queue, settings=settings, inputs=inputs,
+                                         base_url="http://x:8000")
     e = await store.get_experiment(exp_id)
     assert url == f"http://x:8000/r/{e['public_token']}"
     assert (e["query"], e["brand"], e["brand_aliases"], e["competitors"], e["sources"]) == (
@@ -286,6 +288,35 @@ async def test_launch_creates_and_enqueues(store):
     assert (e["engine_mode"], e["model"], e["tool_version"], e["status"]) == ("replay", "mdl", "tv", "queued")
     assert e["est_cost_usd"] == pytest.approx(inputs.est_cost_usd, abs=1e-4)
     assert queue.calls == [(("experiment_job", exp_id), {"_job_id": f"exp-{exp_id}"})]
+    assert recorded is False and await store.arm_specs(exp_id) == []
+
+
+class ArmsAtEnqueue(FakeQueue):
+    """Anota qué brazos tenía el experimento en el momento de encolarlo."""
+
+    def __init__(self, store):
+        super().__init__()
+        self.store, self.arms = store, None
+
+    async def enqueue_job(self, *args, **kwargs):
+        self.arms = [a.code for a in await self.store.arm_specs(args[1])]
+        await super().enqueue_job(*args, **kwargs)
+
+
+@pytest.mark.db
+async def test_launch_applies_the_recorded_arms_before_enqueueing(store, tmp_path):
+    arms = [{"code": "B0", "kind": "baseline", "blocked": [], "target": None, "dose": 0, "search": True, "n": 2},
+            {"code": "PL:p3.com", "kind": "placebo", "blocked": ["p3.com", "www.p3.com"], "target": "p3.com",
+             "dose": None, "search": True, "n": 2}]
+    (tmp_path / "demo.json").write_text(json.dumps(
+        {"query": "best crm for agencies?", "brand": "monday", "brand_aliases": ["monday.com"],
+         "competitors": ["HubSpot"], "sources": ["g2.com"], "arms": arms, "notes": ["nota"]}), encoding="utf-8")
+    settings = Settings(_env_file=None, engine_mode="replay", replay_path=str(tmp_path / "demo.jsonl"))
+    queue = ArmsAtEnqueue(store)
+    exp_id, _, recorded = await launch(store=store, queue=queue, settings=settings, inputs=_inputs(settings),
+                                       base_url="http://x:8000")
+    assert recorded is True and queue.arms == ["B0", "PL:p3.com"]
+    assert (await store.get_experiment(exp_id))["notes"] == ["nota"]
 
 
 def _no_services(monkeypatch):
@@ -311,8 +342,14 @@ def test_launch_main_invalid_source_returns_1(monkeypatch, capsys):
     assert "Invalid source" in capsys.readouterr().out
 
 
-def test_launch_main_replay_opens_store_and_queue(monkeypatch, capsys):
-    settings = Settings(_env_file=None, engine_mode="replay")
+@pytest.mark.parametrize("mode, recorded, line", [
+    ("replay", True, "Using the arms recorded in data/replay/demo.json."),
+    ("replay", False, "Not using recorded arms: data/replay/demo.json is missing, has no arms, or has another "
+                      "question or sources."),
+    ("live", False, None),
+])
+def test_launch_main_opens_store_and_queue(monkeypatch, capsys, mode, recorded, line):
+    settings = Settings(_env_file=None, engine_mode=mode)
     calls = []
 
     class FStore:
@@ -334,7 +371,7 @@ def test_launch_main_replay_opens_store_and_queue(monkeypatch, capsys):
 
     async def fake_launch(*, store, queue, settings, inputs, base_url):
         calls.append(("launch", inputs.brand, inputs.competitors, inputs.sources, inputs.brand_aliases, base_url))
-        return 7, f"{base_url}/r/tok"
+        return 7, f"{base_url}/r/tok", recorded
 
     monkeypatch.setattr(launch_mod, "get_settings", lambda: settings)
     monkeypatch.setattr(launch_mod.Store, "open", fake_open)
@@ -342,13 +379,17 @@ def test_launch_main_replay_opens_store_and_queue(monkeypatch, capsys):
     monkeypatch.setattr(launch_mod, "launch", fake_launch)
     argv = ["--query", "best crm for agencies?", "--brand", "monday", "--aliases", "monday.com, Monday CRM",
             "--competitor", "HubSpot", "--competitor", "Salesforce", "--source", "g2.com", "--source", "capterra.com"]
-    assert launch_mod.main(argv) == 0
+    assert launch_mod.main(argv + (["--yes-spend"] if mode == "live" else [])) == 0
     assert calls == [("open", settings.database_url), "schema", "create_pool",
                      ("launch", "monday", ["HubSpot", "Salesforce"], ["g2.com", "capterra.com"],
                       ["monday.com", "Monday CRM"], "http://localhost:8000"),
                      "pool-closed", "store-closed"]
     out = capsys.readouterr().out
-    assert "7" in out and "http://localhost:8000/r/tok" in out and "replay" in out
+    assert "Experiment 7 queued" in out and "http://localhost:8000/r/tok" in out and f"Mode: {mode}" in out
+    if line:
+        assert line in out.splitlines()
+    else:  # en vivo los brazos grabados nunca se usan: ni se mencionan
+        assert "recorded arms" not in out.lower()
 
 
 # --- volcado e importación ---

@@ -217,6 +217,16 @@ class Store:
                             [(f"{id}|{spec.code}|{i}", id, arm["id"], i) for i in range(spec.n)],
                         )
 
+    async def arm_specs(self, id: int) -> list[ArmSpec]:
+        """Los brazos del experimento como `ArmSpec`, en el orden en que se crearon."""
+        rows = await self._fetchall(
+            """SELECT code, kind, blocked, target, dose, search, n_planned FROM arm
+               WHERE experiment_id = %s ORDER BY id""",
+            (id,),
+        )
+        return [ArmSpec(r["code"], r["kind"], tuple(r["blocked"]), r["target"], r["dose"], r["search"],
+                        r["n_planned"]) for r in rows]
+
     async def pending_runs(self, id: int, kinds: Iterable[str], max_attempts: int = 2) -> list[dict]:
         return await self._fetchall(
             f"""SELECT r.key, r.idx, a.code, a.kind, a.blocked, a.search
