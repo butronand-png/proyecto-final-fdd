@@ -116,7 +116,7 @@ async def test_probe_clean_case():
     runs = out.pop("runs")
     assert out == {
         "query": Q1, "entry": "g2.com/categories", "domain": "g2.com", "host": "g2.com", "prefix": "categories",
-        "b0_entry_runs": 4, "n_per_arm": 4, "failed": 0, "errors": [], "leak_rate": 0.0,
+        "b0_entry_runs": 4, "b0_other_paths_runs": 4, "n_per_arm": 4, "failed": 0, "errors": [], "leak_rate": 0.0,
         "same_domain_other_paths_seen": True, "works": True, "verdict": "works",
         "reason": "leak rate 0.0% (at most 2%) and other paths on g2.com still seen; "
                   "the entry was in 4 of 4 B0 runs",
@@ -138,12 +138,79 @@ async def test_probe_leak_case():
     assert [r["leaked"] for r in out["runs"] if r["arm"] == "PB"] == [True, False, False, False]
 
 
-async def test_probe_no_other_paths_means_it_does_not_work():
+async def test_probe_no_leak_and_no_other_paths_is_inconclusive_not_does_not_work():
     out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr("https://capterra.com/p/1")), Q1, n=3)
     assert out["leak_rate"] == 0.0 and out["same_domain_other_paths_seen"] is False
+    assert out["works"] is None and out["verdict"] == "inconclusive"
+    assert out["reason"] == ("leak rate 0.0% (at most 2%) but no other path on g2.com seen in the blocked runs, so "
+                             "blocking the path cannot be told apart from blocking the whole host (other paths of "
+                             "that host were in 3 of 3 B0 runs); the entry was in 3 of 3 B0 runs")
+
+
+async def test_probe_leak_means_does_not_work_even_without_other_paths():
+    out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), lambda i: _rr("https://g2.com/categories/crm")), Q1, n=3)
+    assert out["same_domain_other_paths_seen"] is False and out["leak_rate"] == 1.0
     assert out["works"] is False and out["verdict"] == "does_not_work"
-    assert out["reason"] == ("no other path on g2.com seen in the blocked runs (other paths of that host were in "
-                             "3 of 3 B0 runs); the entry was in 3 of 3 B0 runs")
+
+
+async def test_probe_entry_never_seen_in_b0_is_inconclusive():
+    # --entry que nunca salió en B0: la tasa de fuga 0 lo es por construcción, no prueba nada.
+    b0 = lambda i: _rr("https://blog.x.com/news/1", "https://blog.x.com/guides/1")  # noqa: E731
+    pb = lambda i: _rr("https://blog.x.com/news/2")  # noqa: E731
+    out = await run_probe(FakeEngine(b0, pb), Q1, n=3, entry=Source("blog.x.com", "other"))
+    assert out["b0_entry_runs"] == 0 and out["b0_other_paths_runs"] == 3
+    assert out["leak_rate"] == 0.0 and out["same_domain_other_paths_seen"] is True
+    assert out["works"] is None and out["verdict"] == "inconclusive"
+    assert out["reason"] == "the entry never appeared in the baseline runs, so a zero leak rate is not evidence"
+
+
+async def test_probe_prefers_the_pair_where_entry_and_other_paths_are_both_frequent():
+    # blog.a.com/best sale siempre pero su otra ruta casi nunca (min 1); b.com/docs y b.com/news salen en 2 de 3.
+    def b0(i):
+        urls = ["https://blog.a.com/best/1"]
+        if i == 0:
+            urls.append("https://blog.a.com/other/1")
+        if i < 2:
+            urls += ["https://b.com/docs/1", "https://b.com/news/1"]
+        return _rr(*urls)
+
+    engine = FakeEngine(b0, lambda i: _rr("https://b.com/news/2"))
+    out = await run_probe(engine, Q1, n=3)
+    assert out["entry"] == "b.com/docs" and out["b0_entry_runs"] == 2 and out["b0_other_paths_runs"] == 2
+    assert out["verdict"] == "works"
+
+
+async def test_probe_entry_choice_ties_prefer_more_entry_runs_then_alphabetical():
+    # a.com/x: entrada 3, otra 1 -> min 1. b.com/p: entrada 1, otra 3 -> min 1, menos corridas con la entrada.
+    # c.com/m y c.com/n: entrada 2 y otra 2 -> min 2: gana c.com/m (alfabético); a.com/x pierde por min.
+    def b0(i):
+        urls = ["https://a.com/x/1"]
+        if i == 0:
+            urls.append("https://a.com/y/1")
+        if i == 0:
+            urls.append("https://b.com/p/1")
+        else:
+            urls.append("https://b.com/q/1")
+        if i < 2:
+            urls += ["https://c.com/m/1", "https://c.com/n/1"]
+        return _rr(*urls)
+
+    out = await run_probe(FakeEngine(b0, lambda i: _rr("https://c.com/n/2")), Q1, n=3)
+    assert out["entry"] == "c.com/m"
+
+    # Mismo min (1) en z.com/x (entrada 3) y b.com/q (entrada 2): gana el de más corridas con la entrada, aunque z.com vaya después.
+    def b0_tie(i):
+        urls = ["https://z.com/x/1"]
+        if i == 0:
+            urls.append("https://z.com/y/1")
+        if i < 2:
+            urls.append("https://b.com/q/1")
+        if i == 0:
+            urls.append("https://b.com/p/1")
+        return _rr(*urls)
+
+    out = await run_probe(FakeEngine(b0_tie, lambda i: _rr("https://z.com/y/2")), Q1, n=3)
+    assert out["entry"] == "z.com/x" and out["b0_entry_runs"] == 3 and out["b0_other_paths_runs"] == 1
 
 
 async def test_probe_without_a_qualifying_domain_is_inconclusive_and_runs_no_blocked_half():
@@ -151,7 +218,8 @@ async def test_probe_without_a_qualifying_domain_is_inconclusive_and_runs_no_blo
     out = await run_probe(engine, Q1, n=3)
     assert _arms(engine) == ["B0"] * 3  # la mitad bloqueada no se corre: no se gasta más
     assert out["verdict"] == "inconclusive" and out["works"] is None
-    assert (out["entry"], out["domain"], out["host"], out["prefix"], out["b0_entry_runs"]) == (None,) * 5
+    assert (out["entry"], out["domain"], out["host"], out["prefix"], out["b0_entry_runs"],
+            out["b0_other_paths_runs"]) == (None,) * 6
     assert out["leak_rate"] is None and out["same_domain_other_paths_seen"] is None
     assert out["reason"] == ("no domain in the B0 results shows 2 different paths on the same host; "
                              "choose an entry with --entry HOST/PREFIX")
@@ -216,7 +284,7 @@ async def test_probe_other_paths_count_only_on_the_blocked_host():
     # Si la API bloqueara todo blog.x.com, las páginas de www.x.com seguirían apareciendo: no prueban nada.
     out = await run_probe(FakeEngine(b0, lambda i: _rr("https://www.x.com/pricing", "https://x.com/blog/2")), Q1, n=2)
     assert out["entry"] == "blog.x.com/guides" and out["leak_rate"] == 0.0
-    assert out["same_domain_other_paths_seen"] is False and out["verdict"] == "does_not_work"
+    assert out["same_domain_other_paths_seen"] is False and out["verdict"] == "inconclusive"
     out = await run_probe(FakeEngine(b0, lambda i: _rr("https://blog.x.com/news/2")), Q1, n=2)
     assert out["same_domain_other_paths_seen"] is True and out["verdict"] == "works"
 

@@ -6,18 +6,20 @@ Uso: uv run python -m scripts.probe_path_blocking [--yes-spend] [--n 10] [--entr
 Siempre imprime primero el plan y el costo estimado (2 x n x 0.0165 USD). Sin --yes-spend sale ahí (no crea
 el motor ni lee la llave). Con --yes-spend:
   1. hace n corridas en B0 (sin bloqueos) con la pregunta; n va de 1 a 20;
-  2. elige la entrada a bloquear: el dominio más frecuente de B0 (contado una vez por corrida) que muestre al
-     menos 2 pares distintos (host, primer segmento de la ruta) en un mismo host, y su par más frecuente
-     (también contado por corrida; los empates, en orden alfabético). --entry HOST/PREFIX la fija a mano;
-  3. si ningún dominio califica (o fallaron todas las corridas de B0), no corre la mitad bloqueada;
+  2. elige la entrada a bloquear: entre los pares (host, primer segmento de la ruta) de hosts con al menos 2
+     segmentos distintos en B0, el que maximiza min(corridas de B0 con la entrada, corridas de B0 con otra
+     página del mismo host); empates: más corridas con la entrada y luego orden alfabético. --entry
+     HOST/PREFIX la fija a mano;
+  3. si ningún host califica (o fallaron todas las corridas de B0), no corre la mitad bloqueada;
   4. si no, hace n corridas bloqueando esa entrada;
   5. escribe en --out el veredicto y la evidencia: las URLs, la fuga y el error de cada corrida, y en
      cuántas corridas de B0 estaba la entrada.
 
-Regla de decisión: el bloqueo por ruta funciona si las fugas son <= 2 % y otras rutas del MISMO host
-siguen apareciendo en al menos una corrida bloqueada. Para dar un veredicto (works true o false) hace
-falta que al menos el 80 % de las corridas bloqueadas terminen bien. Si no, o si no hubo mitad bloqueada,
-el veredicto es "inconclusive" (works null) y el script sale con 1.
+Regla de decisión (con al menos el 80 % de las corridas bloqueadas ok): "does_not_work" (works false) solo si
+las fugas son > 2 %. "works" (true) si las fugas son <= 2 % y otra página del MISMO host apareció en alguna
+corrida bloqueada. "inconclusive" (works null) si no hubo fugas pero no apareció otra página del host (no se
+distingue de bloquear todo el host) o si la entrada nunca apareció en B0 (con --entry); también si no hubo
+mitad bloqueada o terminaron pocas corridas bloqueadas. En ese caso el script sale con 1.
 """
 from __future__ import annotations
 
@@ -65,26 +67,35 @@ def _urls(run: RunResult) -> list[str]:
     return [x["url"] for x in run.results]
 
 
-def _choose_entry(b0: list[RunResult]) -> Source | None:
-    """La entrada a bloquear según la regla del docstring del módulo, o None si ningún dominio califica.
-
-    Los 2 pares distintos tienen que estar en el mismo host: "otras rutas vistas" se mide en el host de la
-    entrada, y con pares en hosts distintos (x.com/a y blog.x.com/b) no quedaría otra ruta que ver.
-    """
-    domain_runs = Counter(d for r in b0 for d in {registrable_domain(u) for u in _urls(r)} if d)
-    pair_runs = Counter(p for r in b0 for p in {_path_pair(u) for u in _urls(r)} - {None})
-    segments_per_host = Counter(host for host, _ in pair_runs)
-    for domain in sorted(domain_runs, key=lambda d: (-domain_runs[d], d)):
-        pairs = [p for p in pair_runs if segments_per_host[p[0]] >= 2 and registrable_domain(p[0]) == domain]
-        if pairs:
-            host, segment = min(pairs, key=lambda p: (-pair_runs[p], p))
-            return Source(host, segment)
-    return None
-
-
 def _other_path(url: str, entry: Source, entries: tuple[str, ...]) -> bool:
     """La URL está en el host de la entrada (sin `www.`) pero fuera del prefijo bloqueado."""
     return _host(url) == entry.host and not is_blocked(url, entries)
+
+
+def _other_runs(runs: list[RunResult], entry: Source) -> int:
+    """En cuántas corridas aparece otra página del host de la entrada, fuera de su prefijo."""
+    entries = tuple(block_entries(entry))
+    return sum(1 for r in runs if any(_other_path(u, entry, entries) for u in _urls(r)))
+
+
+def _choose_entry(b0: list[RunResult]) -> Source | None:
+    """La entrada a bloquear según la regla del docstring del módulo, o None si ningún host califica.
+
+    Califican los pares (host, primer segmento) de hosts con al menos 2 segmentos distintos: "otras rutas
+    vistas" se mide en el host de la entrada. De ellos gana el que maximiza min(corridas con la entrada,
+    corridas con otra página del mismo host): hace falta ver ambas cosas para poder concluir algo. Empates:
+    más corridas con la entrada, luego (host, segmento) en orden alfabético.
+    """
+    pair_runs = Counter(p for r in b0 for p in {_path_pair(u) for u in _urls(r)} - {None})
+    segments_per_host = Counter(host for host, _ in pair_runs)
+    best: tuple[int, int] | None = None
+    best_pair: tuple[str, str] | None = None
+    for pair in sorted(p for p in pair_runs if segments_per_host[p[0]] >= 2):
+        entry_runs = pair_runs[pair]
+        score = (min(entry_runs, _other_runs(b0, Source(*pair))), entry_runs)
+        if best is None or score > best:  # sorted: a igualdad gana el alfabéticamente primero
+            best, best_pair = score, pair
+    return Source(*best_pair) if best_pair else None
 
 
 async def _run_all(engine, reqs: list[RunRequest]) -> tuple[list[RunResult | Exception], float]:
@@ -135,6 +146,7 @@ async def run_probe(engine, query: str, n: int = 10, entry: Source | None = None
             + [_record("PB", i, o, entries) for i, o in enumerate(pb_outs)])
     errors = [{"arm": r["arm"], "idx": r["idx"], "error": r["error"]} for r in runs if not r["ok"]]
     b0_entry_runs = sum(1 for r in runs if r["arm"] == "B0" and r["leaked"]) if entry else None
+    b0_other_paths_runs = _other_runs(b0, entry) if entry else None
     leak_rate = others = works = None
     if pb:
         leak_rate = sum(1 for r in runs if r["arm"] == "PB" and r["leaked"]) / len(pb)
@@ -151,25 +163,29 @@ async def run_probe(engine, query: str, n: int = 10, entry: Source | None = None
         verdict, reason = "inconclusive", (f"only {len(pb)} of {n} blocked runs succeeded; "
                                            f"a verdict needs at least {MIN_OK_SHARE:.0%}")
     else:
-        works = leak_rate <= MAX_LEAK_RATE and others
-        verdict = "works" if works else "does_not_work"
-        parts = []
-        if works:
-            parts.append(f"leak rate {leak_rate:.1%} (at most {MAX_LEAK_RATE:.0%}) and other paths on {entry.host} "
-                         "still seen")
+        b0_others = b0_other_paths_runs
+        tail = f"the entry was in {b0_entry_runs} of {len(b0)} B0 runs"
         if leak_rate > MAX_LEAK_RATE:
-            parts.append(f"leak rate {leak_rate:.1%} is above {MAX_LEAK_RATE:.0%}")
-        if not others:  # ¿pudo verse otra ruta? cuántas corridas de B0 la mostraban
-            b0_others = sum(1 for o in b0 if any(_other_path(u, entry, entries) for u in _urls(o)))
-            parts.append(f"no other path on {entry.host} seen in the blocked runs (other paths of that host "
-                         f"were in {b0_others} of {len(b0)} B0 runs)")
-        reason = "; ".join(parts + [f"the entry was in {b0_entry_runs} of {len(b0)} B0 runs"])
+            works, verdict = False, "does_not_work"
+            reason = f"leak rate {leak_rate:.1%} is above {MAX_LEAK_RATE:.0%}; {tail}"
+        elif b0_entry_runs == 0:
+            verdict, reason = "inconclusive", ("the entry never appeared in the baseline runs, so a zero leak "
+                                               "rate is not evidence")
+        elif others:
+            works, verdict = True, "works"
+            reason = (f"leak rate {leak_rate:.1%} (at most {MAX_LEAK_RATE:.0%}) and other paths on {entry.host} "
+                      f"still seen; {tail}")
+        else:
+            verdict = "inconclusive"
+            reason = (f"leak rate {leak_rate:.1%} (at most {MAX_LEAK_RATE:.0%}) but no other path on {entry.host} "
+                      "seen in the blocked runs, so blocking the path cannot be told apart from blocking the whole "
+                      f"host (other paths of that host were in {b0_others} of {len(b0)} B0 runs); {tail}")
 
     return {
         "query": query, "entry": entry.label if entry else None,
         "domain": registrable_domain(entry.host) if entry else None,
         "host": entry.host if entry else None, "prefix": entry.path if entry else None,
-        "b0_entry_runs": b0_entry_runs, "n_per_arm": n, "leak_rate": leak_rate,
+        "b0_entry_runs": b0_entry_runs, "b0_other_paths_runs": b0_other_paths_runs, "n_per_arm": n, "leak_rate": leak_rate,
         "same_domain_other_paths_seen": others, "works": works, "verdict": verdict, "reason": reason,
         "failed": len(errors), "errors": errors, "cost_usd": cost, "runs": runs,
     }
