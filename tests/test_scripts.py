@@ -12,7 +12,7 @@ from app.config import Settings
 from app.domains import Source, block_entries, registrable_domain
 from app.engine import RunRequest, RunResult
 from app.inputs import validate_experiment_inputs
-from app.pricing import COST_RUN_SEARCH, Usage
+from app.pricing import COST_RUN_SEARCH, Usage, estimate_experiment_cost
 from scripts.launch import launch
 from scripts.probe_path_blocking import run_probe
 from scripts.seed_domain_pool import domains_from_day1, seed
@@ -580,7 +580,7 @@ def test_launch_main_invalid_source_returns_1(monkeypatch, capsys):
 ])
 def test_launch_main_opens_store_and_queue(monkeypatch, capsys, mode, recorded, line):
     settings = Settings(_env_file=None, engine_mode=mode)
-    calls = []
+    calls, before_launch = [], []
 
     class FStore:
         async def apply_schema(self): calls.append("schema")
@@ -601,6 +601,7 @@ def test_launch_main_opens_store_and_queue(monkeypatch, capsys, mode, recorded, 
 
     async def fake_launch(*, store, queue, settings, inputs, base_url):
         calls.append(("launch", inputs.brand, inputs.competitors, inputs.sources, inputs.brand_aliases, base_url))
+        before_launch.append(capsys.readouterr().out)
         return 7, f"{base_url}/r/tok", recorded
 
     monkeypatch.setattr(launch_mod, "get_settings", lambda: settings)
@@ -614,8 +615,12 @@ def test_launch_main_opens_store_and_queue(monkeypatch, capsys, mode, recorded, 
                      ("launch", "monday", ["HubSpot", "Salesforce"], ["g2.com", "capterra.com"],
                       ["monday.com", "Monday CRM"], "http://localhost:8000"),
                      "pool-closed", "store-closed"]
+    # La estimación sale antes de crear y encolar: con --yes-spend, el worker puede empezar a pagar en cuanto se
+    # encola (M5).
+    assert before_launch == [f"Mode: {mode}. Estimated cost: {estimate_experiment_cost(2):.2f} USD.\n"]
     out = capsys.readouterr().out
-    assert "Experiment 7 queued" in out and "http://localhost:8000/r/tok" in out and f"Mode: {mode}" in out
+    assert out.splitlines()[:2] == ["Experiment 7 queued.", "Report: http://localhost:8000/r/tok"]
+    assert "Estimated cost" not in out
     if line:
         assert line in out.splitlines()
     else:  # en vivo los brazos grabados nunca se usan: ni se mencionan

@@ -5,7 +5,8 @@ Uso: uv run python -m scripts.launch --query Q [--brand B] [--aliases "a, b"] [-
 
 Valida las entradas con las mismas reglas del formulario web. En modo `live` (ENGINE_MODE=live) sin
 --yes-spend solo imprime la estimación y sale con 1: no abre la base ni la cola. Si no hay marca ni
-fuentes, es modo estudio. Imprime el id y la URL del reporte.
+fuentes, es modo estudio. Imprime el modo y la estimación antes de crear el experimento, y luego su id y la URL
+del reporte.
 
 En modo `replay`, si `demo.json` (junto a REPLAY_PATH) trae brazos y la misma pregunta y fuentes, crea esos
 brazos grabados antes de encolar (`app.queue.create_and_enqueue`) e imprime si los usó.
@@ -87,9 +88,10 @@ def main(argv: list[str] | None = None) -> int:
               f"(limit {settings.max_experiment_usd:.2f} USD).\nPass --yes-spend to launch it.")
         return 1
 
+    # Antes de crear nada: con --yes-spend, el worker puede empezar a pagar en cuanto el experimento queda en la cola.
+    print(f"Mode: {settings.engine_mode}. Estimated cost: {inputs.est_cost_usd:.2f} USD.", flush=True)
     exp_id, url, recorded = asyncio.run(_launch_main(settings, inputs, args.base_url))
-    print(f"Experiment {exp_id} queued. Mode: {settings.engine_mode}. "
-          f"Estimated cost: {inputs.est_cost_usd:.2f} USD.\nReport: {url}")
+    print(f"Experiment {exp_id} queued.\nReport: {url}")
     if settings.engine_mode == "replay":
         demo = demo_path(settings)
         print(f"Using the arms recorded in {demo}." if recorded else
