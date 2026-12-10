@@ -2,8 +2,9 @@
 
 Uso: uv run python -m scripts.import_reports ARCHIVO.json
 
-Valida todos los volcados antes de insertar alguno. Un experimento cuyo public_token ya existe se omite.
-Sirve para llevar el estudio a otra máquina (la laptop sin internet, el VPS).
+Valida todos los volcados antes de insertar alguno: solo acepta experimentos del estudio (`public_study` en true,
+R90). Un experimento cuyo public_token ya existe se omite. Sirve para llevar el estudio a otra máquina (la laptop sin
+internet, el VPS).
 """
 from __future__ import annotations
 

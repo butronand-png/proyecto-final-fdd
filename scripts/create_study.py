@@ -12,9 +12,11 @@ pasa de MAX_DAILY_USD, avisa que el tope diario pausará el estudio (en `replay`
 cada experimento en cuanto queda encolado; si crear o encolar uno falla, dice cuántos ya están en la cola (en `live`
 ya gastan) y sale con 1, para que nadie vuelva a lanzar el estudio sin revisar el admin.
 
+Es lo único que crea experimentos con `public_study` (R90): solo esos pueden salir en el estudio público.
+
 --publish lista esos experimentos en el estudio público (`is_public`). Si alguno no existe, no terminó, no tiene
-reporte o no es del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada), no lista ninguno y
-sale con 1.
+reporte o no es del estudio (`app.study.is_publishable`: lo creó este script, sin fuentes y con el líder de B0 como
+marca analizada), no lista ninguno y sale con 1.
 
 --export escribe un arreglo JSON con el volcado de cada experimento (`Store.dump_experiment`), el que lee
 `scripts/import_reports.py` para llevar el estudio a otra máquina. El paso 3 del plan sube ese archivo al repo, que
@@ -36,14 +38,15 @@ from pathlib import Path
 from app.config import Settings, get_settings
 from app.inputs import ExperimentInputs, validate_experiment_inputs
 from app.store import Store
-from app.web.report import is_study
+from app.study import is_publishable
 from scripts.export_replay import write_atomically
 from scripts.launch import launch, open_arq_pool, open_store
 
 QUERIES = Path(__file__).resolve().parent.parent / "data" / "study" / "crm_queries.txt"
 DAILY_CAP = ("The daily cap ({:.2f} USD) will pause the study; resume it after 00:00 UTC or raise MAX_DAILY_USD for "
              "this run.")
-NOT_STUDY = "experiment {} is not in study mode (no sources, and the baseline leader as the analyzed brand)"
+NOT_STUDY = ("experiment {} is not a study experiment (created by create_study, with no sources and the baseline leader "
+             "as the analyzed brand)")
 DEMO_NOTE = " (with the arms recorded in demo.json)"
 
 
@@ -73,7 +76,7 @@ async def create_study(*, store: Store, pool, settings: Settings, inputs: list[E
     for i, x in enumerate(inputs):
         try:
             exp_id, url, recorded = await launch(store=store, queue=pool, settings=settings, inputs=x,
-                                                 base_url=base_url)
+                                                 base_url=base_url, public_study=True)
         except Exception as e:  # sin traceback: lo que importa es cuántos quedaron en la cola
             print(f"Stopped after {i} of {len(inputs)} questions: {str(e) or type(e).__name__}", flush=True)
             print("The experiments above are already queued; check /admin before running again.", flush=True)
@@ -89,8 +92,8 @@ async def _create_all(settings: Settings, inputs: list[ExperimentInputs], base_u
 
 async def _dumps(store: Store, ids: list[int]) -> tuple[list[dict], list[str]]:
     """El volcado de cada experimento y, aparte, por qué no se puede listar ni exportar alguno: no existe, no terminó,
-    no tiene reporte o no es del estudio (`is_study`). `/study` no muestra otros, y el archivo de --export va al repo
-    público: el enlace secreto de un experimento del cliente no debe quedar en ninguno de los dos."""
+    no tiene reporte o no es del estudio (`is_publishable`). `/study` no muestra otros, y el archivo de --export va al
+    repo público: el enlace secreto de un experimento del cliente no debe quedar en ninguno de los dos."""
     dumps, problems = [], []
     for exp_id in ids:
         try:
@@ -98,7 +101,7 @@ async def _dumps(store: Store, ids: list[int]) -> tuple[list[dict], list[str]]:
         except ValueError as e:
             problems.append(str(e))
             continue
-        if not is_study(dump["report"]):
+        if not is_publishable(dump):
             problems.append(NOT_STUDY.format(exp_id))
         else:
             dumps.append(dump)

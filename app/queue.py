@@ -47,18 +47,19 @@ class MemoryQueue:
         self.ids.append(exp_id)
 
 
-async def create_and_enqueue(store: Store, queue: Queue, settings: Settings,
-                             inputs: ExperimentInputs) -> tuple[int, str, bool]:
+async def create_and_enqueue(store: Store, queue: Queue, settings: Settings, inputs: ExperimentInputs, *,
+                             public_study: bool = False) -> tuple[int, str, bool]:
     """Crea el experimento con entradas ya validadas y lo encola. Devuelve (id, public_token, si usó los brazos
     grabados de la demo).
 
     El modo, el modelo y la versión de la herramienta salen de `settings`, nunca de quien lanza: el worker
-    rechaza un experimento de otro modo (R46).
+    rechaza un experimento de otro modo (R46). `public_study` solo lo pide `scripts/create_study.py` (R90); el admin y
+    `scripts/launch.py` nunca.
     """
     exp_id, token = await store.create_experiment(
         query=inputs.query, brand=inputs.brand, brand_aliases=inputs.brand_aliases, competitors=inputs.competitors,
         sources=inputs.sources, engine_mode=settings.engine_mode, model=settings.engine_model,
-        tool_version=settings.search_tool_version, est_cost_usd=inputs.est_cost_usd)
+        tool_version=settings.search_tool_version, est_cost_usd=inputs.est_cost_usd, public_study=public_study)
     # Antes de encolar: en replay, la demo repite sus brazos grabados aunque la pila de dominios haya crecido.
     recorded = await apply_recorded_arms(store, exp_id, query=inputs.query, sources=inputs.sources, settings=settings)
     await queue.enqueue_experiment(exp_id)

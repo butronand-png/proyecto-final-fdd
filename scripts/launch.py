@@ -28,13 +28,15 @@ from app.queue import ArqQueue, create_and_enqueue
 from app.store import Store
 
 
-async def launch(*, store: Store, queue, settings: Settings, inputs: ExperimentInputs,
-                 base_url: str) -> tuple[int, str, bool]:
+async def launch(*, store: Store, queue, settings: Settings, inputs: ExperimentInputs, base_url: str,
+                 public_study: bool = False) -> tuple[int, str, bool]:
     """Crea el experimento y lo encola en `queue`, un pool de arq, como el admin (`create_and_enqueue`).
 
-    Devuelve (id, URL del reporte, si usó los brazos grabados de la demo).
+    Devuelve (id, URL del reporte, si usó los brazos grabados de la demo). `public_study` solo lo pide
+    `scripts.create_study` (R90); `main` nunca.
     """
-    exp_id, token, recorded = await create_and_enqueue(store, ArqQueue(queue), settings, inputs)
+    exp_id, token, recorded = await create_and_enqueue(store, ArqQueue(queue), settings, inputs,
+                                                       public_study=public_study)
     return exp_id, f"{base_url.rstrip('/')}/r/{token}", recorded
 
 

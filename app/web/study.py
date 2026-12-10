@@ -2,7 +2,8 @@
 reporte, las frases que las resumen y el histograma de los efectos de las fuentes contra los de los placebos.
 
 Lista los experimentos terminados, públicos y con reporte (`Store.public_reports`), del más reciente al más viejo, y
-de ellos solo los del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada). La agregación es
+de ellos solo los del estudio (`app.study.is_publishable`: los creó create_study, sin fuentes y con el líder de B0
+como marca analizada). La agregación es
 `app.study.aggregate_study`; las frases y el histograma salen de aquí y la plantilla solo los acomoda. Las frases
 describen mediciones: con 30 corridas por brazo, el mayor efecto de una pregunta puede ser ruido (R63).
 """
@@ -13,10 +14,10 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from app.study import aggregate_study
+from app.study import aggregate_study, is_publishable
 from app.web.common import render, store_of
 from app.web.formatting import signed, whole_points
-from app.web.report import LABEL_CLASSES, is_study, retrieval_note, tied_with
+from app.web.report import LABEL_CLASSES, retrieval_note, tied_with
 
 study_router = APIRouter()
 
@@ -35,11 +36,11 @@ async def study_page(request: Request) -> Response:
 def study_view(experiments: list[dict]) -> dict[str, Any]:
     """Lo que la plantilla necesita: las filas con el token de su reporte, las frases, las fechas y el histograma.
 
-    Solo cuentan los experimentos del estudio (`is_study`). Uno del cliente o con una marca escrita que no es el
-    líder, listado por error, no sale, ni su enlace secreto: la página lo describiría como una pregunta del estudio.
-    Sin ninguno, la página dice que no hay estudio.
+    Solo cuentan los experimentos del estudio (`is_publishable`). Uno del cliente, listado por error, no sale, ni su
+    enlace secreto, aunque su marca escrita resulte el líder de B0: la página lo describiría como una pregunta del
+    estudio. Sin ninguno, la página dice que no hay estudio.
     """
-    experiments = [e for e in experiments if is_study(e["report"])]
+    experiments = [e for e in experiments if is_publishable(e)]
     if not experiments:
         return {"rows": []}
     study = aggregate_study([e["report"] for e in experiments])

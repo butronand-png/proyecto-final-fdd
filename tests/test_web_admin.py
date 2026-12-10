@@ -39,6 +39,13 @@ DUPLICATE_NOTICE = "That form was already submitted, so no second experiment was
 SPEND_ERROR = "Please confirm the spend to launch a live experiment."
 DEMO = {"query": Q, "brand": "Monday", "brand_aliases": ["monday.com", "Monday CRM"],
         "competitors": ["HubSpot|HubSpot CRM", "Salesforce"], "sources": ["g2.com", "capterra.com"]}
+# Lo que lee is_study de un reporte: modo estudio, y la marca analizada es la líder de B0.
+STUDY_REPORT = {"mode": "study", "brands": [{"brand": "hubspot", "is_client": True, "is_leader": True}]}
+CLIENT_REPORT = {"mode": "client", "brands": [{"brand": "monday", "is_client": True, "is_leader": False}]}
+LIST_RULE = ("Only study experiments (created by scripts.create_study, with no sources and the baseline leader as the "
+             "analyzed brand) can be listed; the study shows them once they are done.")
+NOT_LISTED = ("Not listed: only study experiments (created by scripts.create_study, with no sources and the baseline "
+              "leader as the analyzed brand) can be listed in the study.")
 
 
 def _settings(tmp_path, **kw) -> Settings:
@@ -406,6 +413,7 @@ async def test_create_in_study_mode_keeps_brand_and_sources_empty(store, tmp_pat
                          data=await new_form(c, brand=" ", aliases="", competitors="", sources=""))
     e = await store.get_experiment(_created_id(r))
     assert (e["brand"], e["sources"], e["brand_aliases"]) == (None, [], [])
+    assert e["public_study"] is False  # solo scripts/create_study.py crea experimentos del estudio (R90)
     assert e["est_cost_usd"] == pytest.approx(estimate_experiment_cost(0), abs=1e-4) and queue.ids == [e["id"]]
 
 
@@ -789,15 +797,15 @@ async def test_cancel_never_overwrites_an_experiment_that_finished_meanwhile(sto
 
 @pytest.mark.db
 async def test_publish_sets_the_state_the_page_asked_for(store, tmp_path):
-    eid = await _experiment(store, status="done")
+    eid = await _experiment(store, status="done", brand="hubspot", brand_aliases=[], competitors=[], sources=[],
+                            public_study=True)
+    await store.save_report(eid, STUDY_REPORT)
     target = re.compile(r'<input type="hidden" name="public" value="([01])">')
     async with _client(_app(store, tmp_path)) as c:
         await login(c)
         token = await csrf(c, "/admin")
         page = (await c.get(f"/admin/experiments/{eid}")).text
-        assert target.findall(page) == ["1"] and "List in the study" in page
-        assert ("Only done experiments in study mode (no sources, and the baseline leader as the analyzed brand) "
-                "appear in the study.") in page
+        assert target.findall(page) == ["1"] and "List in the study" in page and LIST_RULE in page
         # Dos clics (o una segunda pestaña vieja) piden lo mismo dos veces: el segundo no lo regresa.
         for public, expected in (("1", True), ("1", True), ("0", False), ("0", False)):
             r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, "public": public})
@@ -810,6 +818,34 @@ async def test_publish_sets_the_state_the_page_asked_for(store, tmp_path):
             r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, **bad})
             assert r.status_code == 400, bad
     assert (await store.get_experiment(eid))["is_public"] is True
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("public_study, report", [(False, STUDY_REPORT), (True, CLIENT_REPORT), (True, None)],
+                         ids=["not-from-create-study", "client-report", "no-report-yet"])
+async def test_only_a_study_experiment_can_be_listed(store, tmp_path, public_study, report):
+    # R90: el botón sale solo si el experimento puede ir al estudio, y la ruta rechaza el mismo POST hecho a mano.
+    eid = await _experiment(store, status="done", sources=[], public_study=public_study)
+    if report is not None:
+        await store.save_report(eid, report)
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        page = (await c.get(f"/admin/experiments/{eid}")).text
+        r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": await csrf(c, "/admin"), "public": "1"})
+    assert LIST_RULE in page and f'action="/admin/experiments/{eid}/publish"' not in page
+    assert r.status_code == 409 and NOT_LISTED in r.text
+    assert (await store.get_experiment(eid))["is_public"] is False
+
+
+@pytest.mark.db
+async def test_a_listed_experiment_that_is_not_a_study_can_still_be_removed(store, tmp_path):
+    eid = await _experiment(store, status="done")  # del cliente, listado antes de R90
+    await store.set_public(eid, True)
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        assert "Remove from the study" in (await c.get(f"/admin/experiments/{eid}")).text
+        r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": await csrf(c, "/admin"), "public": "0"})
+    assert r.status_code == 303 and (await store.get_experiment(eid))["is_public"] is False
 
 
 @pytest.mark.db

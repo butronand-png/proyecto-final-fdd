@@ -1,5 +1,5 @@
-"""El estudio público: junta los reportes de las preguntas del estudio (`app.report.build_report`) en una tabla y en
-dos listas de efectos, los de las fuentes y los de los placebos.
+"""El estudio público: qué experimentos pueden salir en él (`is_publishable`) y la agregación de sus reportes
+(`app.report.build_report`) en una tabla y en dos listas de efectos, los de las fuentes y los de los placebos.
 
 `aggregate_study` es pura, como `build_report`: no lee la base ni da formato. La página `/study`
 (`app.web.study`) escribe las frases y el histograma con lo que devuelve.
@@ -11,6 +11,30 @@ from app.report import LABEL_MOVES, effect_key
 # Si una pregunta entra en "In k of m" (R69, R88): se compara, sus fuentes medidas empatan todas en el conteo de B0,
 # o le faltan datos.
 COMPARED, TIED, NO_DATA = "compared", "tied", "no_data"
+
+
+def is_study(report: dict) -> bool:
+    """True si la marca analizada es la que eligió el pipeline: la más recomendada en B0 (modo estudio).
+
+    `report["mode"]` dice "study" siempre que no se escribieron fuentes, también con una marca escrita: entonces solo
+    se bloquean las 5 fuentes más recuperadas en B0, y la marca sigue siendo la del cliente. En un estudio el pipeline
+    toma al líder como marca, así que la fila del cliente es la del líder; si no lo es, la marca la escribió el usuario.
+    Una marca escrita que resulta ser el líder pasa (el límite aceptado de la Task 14): la página del reporte lo usa
+    solo para su texto, y publicar exige además `public_study` (`is_publishable`).
+    """
+    client = next((b for b in report["brands"] if b["is_client"]), None)
+    return report["mode"] == "study" and client is not None and client["is_leader"]
+
+
+def is_publishable(exp: dict) -> bool:
+    """Si el experimento puede salir en el estudio público (R90): en `/study`, con `--publish` y `--export` de
+    `scripts/create_study.py` (el archivo va al repo público) y con "List in the study" del admin.
+
+    Solo uno que creó `scripts/create_study.py` (`public_study`) y cuyo reporte es del estudio (`is_study`). El reporte
+    solo no basta: un cliente que escribe su marca, sin fuentes, y resulta el líder de B0 deja un reporte igual al de
+    un estudio, y publicarlo subiría su pregunta, su marca y el enlace secreto a su reporte (P1).
+    """
+    return bool(exp["public_study"]) and bool(exp["report"]) and is_study(exp["report"])
 
 
 def _most_retrieved(sources: list[dict]) -> list[dict]:

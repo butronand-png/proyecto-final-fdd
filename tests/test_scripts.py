@@ -517,6 +517,7 @@ async def test_launch_creates_and_enqueues(store, tmp_path):
         "best crm for agencies?", "monday", ["monday.com"], ["HubSpot"], ["g2.com"])
     assert (e["engine_mode"], e["model"], e["tool_version"], e["status"]) == ("replay", "mdl", "tv", "queued")
     assert e["est_cost_usd"] == pytest.approx(inputs.est_cost_usd, abs=1e-4)
+    assert e["public_study"] is False  # solo create_study crea experimentos del estudio (R90)
     assert queue.calls == [(("experiment_job", exp_id), {"_job_id": f"exp-{exp_id}"})]
     assert recorded is False and await store.arm_specs(exp_id) == []
 
@@ -630,9 +631,10 @@ def test_launch_main_opens_store_and_queue(monkeypatch, capsys, mode, recorded, 
 # --- volcado e importación ---
 
 async def _done_experiment(store, *, public=True):
+    """Un experimento terminado como los que exporta create_study (`public_study`); su reporte es de mentira."""
     eid, tok = await store.create_experiment(
         query="best crm?", brand="monday", brand_aliases=["monday.com"], competitors=["HubSpot"],
-        sources=["g2.com"], engine_mode="live", model="m", tool_version="t", est_cost_usd=9.417)
+        sources=["g2.com"], engine_mode="live", model="m", tool_version="t", est_cost_usd=9.417, public_study=True)
     await store.add_notes(eid, ["nota uno"])
     await store.save_report(eid, {"verdict": "ok", "effects": [{"source": "g2.com", "delta": 0.25}]})
     await store.set_public(eid, public)
@@ -646,7 +648,8 @@ async def test_dump_and_import_roundtrip(store):
     dump = await store.dump_experiment(eid)
     assert set(dump) == {"public_token", "query", "brand", "brand_aliases", "competitors", "sources", "notes",
                          "engine_mode", "model", "tool_version", "est_cost_usd", "report", "is_public",
-                         "created_at", "finished_at"}
+                         "public_study", "created_at", "finished_at"}
+    assert dump["public_study"] is True
     assert dump["est_cost_usd"] == pytest.approx(9.417) and isinstance(dump["created_at"], str)
     assert isinstance(dump["finished_at"], str)
     json.dumps(dump)  # serializable
@@ -658,6 +661,7 @@ async def test_dump_and_import_roundtrip(store):
     assert await store.import_experiment(dump) is True
     e = await store.get_experiment_by_token(tok)
     assert e["status"] == "done" and e["is_public"] is True and e["report"] == before["report"]
+    assert e["public_study"] is True
     assert e["notes"] == ["nota uno"] and e["engine_mode"] == "live" and e["est_cost_usd"] == pytest.approx(9.417)
     assert e["created_at"] == before["created_at"] and e["finished_at"] == before["finished_at"]
     assert await store.import_experiment(dump) is False
@@ -714,6 +718,25 @@ async def test_import_reports_validates_everything_before_inserting(store, tmp_p
     assert await asyncio.to_thread(import_reports.main, [str(f)]) == 1
     assert "query" in capsys.readouterr().out
     assert await store.get_experiment_by_token(tok) is None  # el bueno tampoco se insertó
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("public_study", [False, None, "true"])
+async def test_import_refuses_a_dump_that_is_not_from_the_study(store, tmp_path, monkeypatch, capsys, public_study):
+    # El archivo de --export va al repo público y solo lleva experimentos del estudio (R90): uno sin public_study en
+    # true no entra, y con él no entra ninguno.
+    eid, tok = await _done_experiment(store)
+    good = await store.dump_experiment(eid)
+    await store._execute("DELETE FROM experiment WHERE id = %s", (eid,))
+    bad = dict(good, public_token="otro", public_study=public_study)
+    with pytest.raises(ValueError, match="dump key 'public_study' must be true"):
+        await store.import_experiment(bad)
+    f = tmp_path / "reports.json"
+    f.write_text(json.dumps([good, bad]), encoding="utf-8")
+    monkeypatch.setattr(import_reports, "get_settings", lambda: Settings(_env_file=None, database_url=TEST_DSN))
+    assert await asyncio.to_thread(import_reports.main, [str(f)]) == 1
+    assert "dump #1: dump key 'public_study' must be true" in capsys.readouterr().out
+    assert await store.list_experiments() == []
 
 
 def test_import_reports_rejects_a_non_array(tmp_path, capsys):

@@ -17,8 +17,21 @@ async def test_experiment_roundtrip(store):
         competitors=["HubSpot"], sources=["g2.com"], engine_mode="replay", model="m", tool_version="t", est_cost_usd=9.417)
     e = await store.get_experiment(eid)
     assert e["status"] == "queued" and e["sources"] == ["g2.com"] and len(tok) >= 20
+    assert e["public_study"] is False  # solo scripts/create_study.py crea experimentos del estudio (R90)
     assert (await store.get_experiment_by_token(tok))["id"] == eid
     assert eid in await store.resumable_experiment_ids()
+    study, _ = await store.create_experiment(query="best crm?", brand=None, brand_aliases=None, competitors=None,
+        sources=None, engine_mode="replay", model="m", tool_version="t", est_cost_usd=6.94, public_study=True)
+    assert (await store.get_experiment(study))["public_study"] is True
+
+async def test_the_schema_applies_again_and_adds_public_study_to_an_older_table(store):
+    await store.apply_schema()  # el fixture ya lo aplicó: cada arranque lo vuelve a aplicar
+    # Una base de antes de la columna (R93): la tabla sin public_study y con un experimento.
+    await store._execute("ALTER TABLE experiment DROP COLUMN public_study")
+    await store._execute("""INSERT INTO experiment (public_token, query, engine_mode, model, tool_version)
+                            VALUES ('older', 'best crm?', 'live', 'm', 't')""")
+    await store.apply_schema()
+    assert (await store.get_experiment_by_token("older"))["public_study"] is False
 
 async def test_ensure_arms_is_idempotent(store, exp):
     specs = baseline_arms(3, 2)
@@ -124,7 +137,7 @@ async def test_public_reports_lists_done_public_experiments_with_their_report_ne
     await make("done without report", report=False, day=16)
     rows = await store.public_reports()
     assert [r["query"] for r in rows] == ["new", "old", "imported without date"]  # sin fecha, al final
-    assert set(rows[0]) == {"public_token", "query", "brand", "finished_at", "report"}
+    assert set(rows[0]) == {"public_token", "query", "brand", "finished_at", "report", "public_study"}
     assert rows[0]["report"] == {"query": "new", "sources": []}
 
 async def test_runs_shape_and_floats(store, exp):

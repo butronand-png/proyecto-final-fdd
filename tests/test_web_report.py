@@ -21,8 +21,9 @@ from app.extract import AliasMap
 from app.pricing import Usage
 from app.queue import MemoryQueue
 from app.report import build_report
+from app.study import is_study
 from app.web.main import WEB_DIR, create_app
-from app.web.report import freq_vs_cause, is_study, tied_with
+from app.web.report import freq_vs_cause, tied_with
 from app.web.security import MemoryHits
 from tests.test_report import DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
 

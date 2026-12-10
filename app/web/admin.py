@@ -15,6 +15,7 @@ from app.inputs import ExperimentInputs, validate_experiment_inputs
 from app.pricing import estimate_experiment_runs
 from app.queue import create_and_enqueue
 from app.store import CANCELLABLE
+from app.study import is_publishable
 from app.web.common import hits_of, queue_of, render, runs_csv_response, see_other, settings_of, store_of
 from app.web.security import (check_password, client_ip, end_session, is_admin, require_admin, start_admin_session,
                               verify_csrf)
@@ -24,6 +25,8 @@ FORM_ID_WINDOW_S = 3600  # un form_id lanza un solo experimento; otro envío con
 SPEND_NOT_CONFIRMED = "Please confirm the spend to launch a live experiment."
 STOPPED = ("done", "error", "paused_budget")  # el progreso deja de actualizarse
 RESUMABLE = ("paused_budget", "error")
+NOT_LISTED = ("Not listed: only study experiments (created by scripts.create_study, with no sources and the baseline "
+              "leader as the analyzed brand) can be listed in the study.")
 
 
 # --- Acceso ---
@@ -140,10 +143,12 @@ async def _experiment_or_404(request: Request, exp_id: int) -> dict:
 
 
 async def _status_context(request: Request, exp: dict) -> dict[str, Any]:
-    """Lo que necesita `_progress.html`: avance, si sigue consultando y qué acciones caben en el estado."""
+    """Lo que necesitan `_progress.html` y la página del experimento: avance, si sigue consultando, qué acciones caben
+    en el estado y si se puede listar en el estudio (R90)."""
     status = exp["status"]
     return {"exp": exp, "progress": await store_of(request).progress(exp["id"]), "polling": status not in STOPPED,
-            "can_resume": status in RESUMABLE, "can_cancel": status in CANCELLABLE}
+            "can_resume": status in RESUMABLE, "can_cancel": status in CANCELLABLE,
+            "can_list": is_publishable(exp)}
 
 
 def _back_to(exp_id: int) -> RedirectResponse:
@@ -238,11 +243,17 @@ async def cancel_experiment(request: Request, exp_id: int, csrf: Annotated[str, 
 async def publish_experiment(request: Request, exp_id: int, csrf: Annotated[str, Form()] = "",
                              public: Annotated[str, Form()] = "") -> Response:
     """La página manda el estado que quiere (public=1 lista, public=0 quita), no un cambio a ciegas: un doble clic o
-    una pestaña vieja repiten el mismo estado en vez de regresarlo."""
+    una pestaña vieja repiten el mismo estado en vez de regresarlo.
+
+    Solo se lista un experimento del estudio (`is_publishable`, R90), aunque el id llegue a mano; quitar uno siempre
+    se puede."""
     verify_csrf(request, csrf)
-    await _experiment_or_404(request, exp_id)
+    exp = await _experiment_or_404(request, exp_id)
     if public not in ("0", "1"):
         raise HTTPException(400, "public must be 0 or 1")
+    if public == "1" and not is_publishable(exp):
+        return render(request, "admin/detail.html", {**await _status_context(request, exp), "notice": NOT_LISTED},
+                      status_code=409)
     await store_of(request).set_public(exp_id, public == "1")
     return _back_to(exp_id)
 

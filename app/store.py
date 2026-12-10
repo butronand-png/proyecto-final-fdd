@@ -33,11 +33,11 @@ def is_cancelled(exp: dict) -> bool:
 
 _EXPERIMENT_COLS = """id, public_token, query, brand, brand_aliases, competitors, sources, notes,
     status, phase, engine_mode, model, tool_version, est_cost_usd::float8 AS est_cost_usd,
-    is_public, report, error, created_at, finished_at"""
+    is_public, public_study, report, error, created_at, finished_at"""
 # Sin `report` (pesado): la lista no lo necesita.
 _EXPERIMENT_LIST_COLS = """id, public_token, query, brand, brand_aliases, competitors, sources, notes,
     status, phase, engine_mode, model, tool_version, est_cost_usd::float8 AS est_cost_usd,
-    is_public, error, created_at, finished_at"""
+    is_public, public_study, error, created_at, finished_at"""
 
 _RUN_ORDER = "ORDER BY a.id, r.idx"
 
@@ -69,11 +69,16 @@ def _jsonb(value: Any) -> Jsonb | None:
 
 
 DUMP_KEYS = ("public_token", "query", "brand", "brand_aliases", "competitors", "sources", "notes", "engine_mode",
-             "model", "tool_version", "est_cost_usd", "report", "is_public", "created_at", "finished_at")
+             "model", "tool_version", "est_cost_usd", "report", "is_public", "public_study", "created_at",
+             "finished_at")
 
 
 def validate_dump(dump: Any) -> None:
-    """Revisa que un volcado de `dump_experiment` esté completo y bien formado. Lanza `ValueError`."""
+    """Revisa que un volcado de `dump_experiment` esté completo y bien formado. Lanza `ValueError`.
+
+    Solo se exportan experimentos del estudio (`scripts/create_study.py --export`, R90), así que `public_study` debe ser
+    true: un volcado de otro experimento no se importa.
+    """
     if not isinstance(dump, dict):
         raise ValueError("each dump must be a JSON object")
     for key in DUMP_KEYS:
@@ -89,6 +94,8 @@ def validate_dump(dump: Any) -> None:
         raise ValueError("dump key 'report' must be an object")
     if not isinstance(dump["is_public"], bool):
         raise ValueError("dump key 'is_public' must be true or false")
+    if dump["public_study"] is not True:
+        raise ValueError("dump key 'public_study' must be true: only study experiments are exported")
     for key in ("created_at", "finished_at"):
         if dump[key] is not None:
             try:
@@ -144,15 +151,17 @@ class Store:
     async def create_experiment(
         self, *, query: str, brand: str | None, brand_aliases: list[str] | None,
         competitors: list[str] | None, sources: list[str] | None, engine_mode: str, model: str,
-        tool_version: str, est_cost_usd: float | None,
+        tool_version: str, est_cost_usd: float | None, public_study: bool = False,
     ) -> tuple[int, str]:
+        """`public_study` solo lo pone `scripts/create_study.py`: sin él, el experimento nunca sale en el estudio
+        público (R90)."""
         token = secrets.token_urlsafe(16)
         row = await self._fetchone(
             """INSERT INTO experiment (public_token, query, brand, brand_aliases, competitors, sources,
-                                       engine_mode, model, tool_version, est_cost_usd)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                                       engine_mode, model, tool_version, est_cost_usd, public_study)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (token, query, brand, Jsonb(brand_aliases or []), Jsonb(competitors or []),
-             Jsonb(sources or []), engine_mode, model, tool_version, est_cost_usd),
+             Jsonb(sources or []), engine_mode, model, tool_version, est_cost_usd, public_study),
         )
         assert row is not None
         return row["id"], token
@@ -395,12 +404,12 @@ class Store:
         row = await self._fetchone(
             """INSERT INTO experiment (public_token, query, brand, brand_aliases, competitors, sources, notes,
                                        status, phase, engine_mode, model, tool_version, est_cost_usd, is_public,
-                                       report, created_at, finished_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'done', 'report', %s, %s, %s, %s, %s, %s, %s, %s)
+                                       public_study, report, created_at, finished_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'done', 'report', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (public_token) DO NOTHING RETURNING id""",
             (dump["public_token"], dump["query"], dump["brand"], Jsonb(dump["brand_aliases"]),
              Jsonb(dump["competitors"]), Jsonb(dump["sources"]), Jsonb(dump["notes"]), dump["engine_mode"],
-             dump["model"], dump["tool_version"], dump["est_cost_usd"], dump["is_public"],
+             dump["model"], dump["tool_version"], dump["est_cost_usd"], dump["is_public"], dump["public_study"],
              Jsonb(_json_safe(dump["report"])), datetime.fromisoformat(dump["created_at"]),
              datetime.fromisoformat(dump["finished_at"]) if dump["finished_at"] else None),
         )
@@ -413,9 +422,10 @@ class Store:
 
     async def public_reports(self) -> list[dict]:
         """Los experimentos listados en el estudio (`/study`), con su reporte: terminados, públicos y con reporte, del
-        más reciente al más viejo; uno importado sin fecha de fin va al final."""
+        más reciente al más viejo; uno importado sin fecha de fin va al final. `/study` muestra solo los que cumplen
+        `app.study.is_publishable`, así que lleva `public_study`."""
         return await self._fetchall(
-            """SELECT public_token, query, brand, finished_at, report FROM experiment
+            """SELECT public_token, query, brand, finished_at, report, public_study FROM experiment
                WHERE status = 'done' AND is_public AND report IS NOT NULL
                ORDER BY finished_at DESC NULLS LAST, id DESC""")
 

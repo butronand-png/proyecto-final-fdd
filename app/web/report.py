@@ -14,6 +14,7 @@ from fastapi.responses import Response
 
 from app.extract import AliasMap
 from app.report import LABEL_MOVES, LABEL_POSSIBLE, pct
+from app.study import is_study
 from app.web.common import render, runs_csv_response, store_of
 from app.web.formatting import pts, pts_interval, rho, verdict
 
@@ -111,17 +112,6 @@ def report_view(exp: dict, report: dict) -> dict[str, Any]:
 
 def _client_row(report: dict) -> dict | None:
     return next((b for b in report["brands"] if b["is_client"]), None)
-
-
-def is_study(report: dict) -> bool:
-    """True si la marca analizada es la que eligió el pipeline: la más recomendada en B0 (modo estudio).
-
-    `report["mode"]` dice "study" siempre que no se escribieron fuentes, también con una marca escrita: entonces solo
-    se bloquean las 5 fuentes más recuperadas en B0, y la marca sigue siendo la del cliente. En un estudio el pipeline
-    toma al líder como marca, así que la fila del cliente es la del líder; si no lo es, la marca la escribió el usuario.
-    """
-    client = _client_row(report)
-    return report["mode"] == "study" and client is not None and client["is_leader"]
 
 
 def _whose(subject: str | None, *, start: bool = False) -> str:

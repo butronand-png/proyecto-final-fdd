@@ -54,6 +54,7 @@ async def test_create_and_enqueue_creates_the_recorded_arms_before_the_queue_get
     # El modo, el modelo y la versión de la herramienta salen de la configuración del servidor.
     assert (e["engine_mode"], e["model"], e["tool_version"], e["status"]) == ("replay", "mdl", "tv", "queued")
     assert e["est_cost_usd"] == pytest.approx(inputs.est_cost_usd, abs=1e-4)
+    assert e["public_study"] is False  # el admin y launch nunca crean experimentos del estudio (R90)
 
 
 @pytest.mark.db

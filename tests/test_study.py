@@ -28,13 +28,14 @@ from app.extract import AliasMap
 from app.pricing import estimate_experiment_cost
 from app.queue import MemoryQueue
 from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, build_report
-from app.study import aggregate_study
+from app.study import aggregate_study, is_study
 from app.web.main import WEB_DIR, create_app
 from app.web.security import MemoryHits
 from app.web.report import freq_vs_cause, headline
 from app.web.study import detectable_sentence, histogram, summary_sentences
 from tests.conftest import TEST_DSN
 from tests.test_report import AL, DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
+from tests.test_web_admin import _app as admin_app, _client as admin_client, csrf, login
 from tests.test_web_report import NOTICES, _contrast, _recommend, _rows, _visible
 
 QUERIES = [
@@ -76,6 +77,10 @@ TIED_ONE = ("1 question could not be compared: Claude retrieved all its tested s
 TIED_MANY = ("{} questions could not be compared: in each, Claude retrieved all the tested sources with a measured "
              "effect in the same number of baseline runs, so frequency can't tell them apart.")
 NO_DATA = "No question could be compared for lack of data."
+NOT_STUDY = ("experiment {} is not a study experiment (created by create_study, with no sources and the baseline leader "
+             "as the analyzed brand)")
+NOT_LISTED = ("Not listed: only study experiments (created by scripts.create_study, with no sources and the baseline "
+              "leader as the analyzed brand) can be listed in the study.")
 # El B0 de la pregunta 1 del día 1: las 5 fuentes del estudio salen en las 60 corridas; fluidcrm.io tiene el mayor
 # efecto (−30 pts, detectable).
 DAY1_KS = dict(zip(DAY1[:5], (22, 20, 23, 15, 21)))
@@ -492,12 +497,12 @@ async def _get(store, tmp_path, path: str = "/study") -> httpx.Response:
 
 async def _experiment(store, report: dict | None = None, *, status: str = "done", public: bool = False,
                       day: int = 13) -> tuple[int, str]:
-    """Un experimento del estudio (sin marca escrita ni fuentes) con `report` guardado, terminado el `day` de
-    diciembre."""
+    """Un experimento del estudio (sin marca escrita ni fuentes, creado por create_study: `public_study`) con `report`
+    guardado, terminado el `day` de diciembre."""
     eid, token = await store.create_experiment(
         query=report["query"] if report else QUERIES[1], brand=report["brand"] if report else None,
         brand_aliases=[], competitors=[], sources=[], engine_mode="replay", model="claude-haiku-5-5",
-        tool_version="web_search_20260318", est_cost_usd=estimate_experiment_cost(0))
+        tool_version="web_search_20260318", est_cost_usd=estimate_experiment_cost(0), public_study=True)
     if report is not None:
         await store.save_report(eid, report)
     await store.set_public(eid, public)
@@ -790,7 +795,7 @@ async def test_replay_creates_and_enqueues_the_ten_questions(store, tmp_path, mo
     exps = sorted(await store.list_experiments(), key=lambda e: e["id"])
     assert [e["query"] for e in exps] == QUERIES
     assert {(e["brand"], tuple(e["brand_aliases"]), tuple(e["competitors"]), tuple(e["sources"]), e["engine_mode"],
-             e["status"]) for e in exps} == {(None, (), (), (), "replay", "queued")}
+             e["status"], e["public_study"]) for e in exps} == {(None, (), (), (), "replay", "queued", True)}
     assert all(e["est_cost_usd"] == pytest.approx(estimate_experiment_cost(0), abs=1e-4) for e in exps)
     # Con el trabajo y el id que espera el worker (`create_and_enqueue` con `ArqQueue`), en el orden del archivo.
     assert pool.calls == [(("experiment_job", e["id"]), {"_job_id": f"exp-{e['id']}"}) for e in exps]
@@ -879,8 +884,7 @@ async def test_publish_refuses_an_experiment_that_is_not_a_study(store, tmp_path
     assert await asyncio.to_thread(create_study.main, ["--publish", str(study), *map(str, others)]) == 1
     out = capsys.readouterr().out.splitlines()
     for exp_id in others:
-        assert (f"Cannot publish: experiment {exp_id} is not in study mode (no sources, and the baseline leader as "
-                "the analyzed brand).") in out
+        assert f"Cannot publish: {NOT_STUDY.format(exp_id)}." in out
     assert "Nothing was published." in out
     assert [(await store.get_experiment(i))["is_public"] for i in (study, *others)] == [False] * 3
 
@@ -903,8 +907,11 @@ async def test_export_writes_the_dumps_that_import_reports_reads(store, tmp_path
     assert await asyncio.to_thread(import_reports.main, [str(out)]) == 0
     assert "Imported 2 of 2 (0 already present)" in capsys.readouterr().out
     imported = [await store.get_experiment_by_token(d["public_token"]) for d in dumps]
-    assert [(e["status"], e["is_public"]) for e in imported] == [("done", True), ("done", False)]
+    assert [(e["status"], e["is_public"], e["public_study"]) for e in imported] == [("done", True, True),
+                                                                                   ("done", False, True)]
     assert [e["report"] for e in imported] == saved
+    page = (await _get(store, tmp_path)).text  # y la otra máquina lo lista en /study
+    assert f'<a href="/r/{dumps[0]["public_token"]}">{QUERIES[0]}</a>' in html.unescape(page)
 
 
 @pytest.mark.db
@@ -935,8 +942,7 @@ async def test_export_refuses_an_experiment_that_is_not_a_study(store, tmp_path,
     assert await asyncio.to_thread(create_study.main, argv) == 1
     out = capsys.readouterr().out.splitlines()
     for exp_id in others:
-        assert (f"Cannot export: experiment {exp_id} is not in study mode (no sources, and the baseline leader as the "
-                "analyzed brand).") in out
+        assert f"Cannot export: {NOT_STUDY.format(exp_id)}." in out
     assert "No file was written." in out
     assert list(out_dir.iterdir()) == []
 
@@ -962,6 +968,56 @@ async def test_export_includes_the_unlisted_studies_and_names_them(store, tmp_pa
     dumps = json.loads(out.read_text(encoding="utf-8"))
     assert [(d["query"], d["is_public"]) for d in dumps] == [(QUERIES[0], True), (QUERIES[1], False),
                                                              (QUERIES[2], False)]
+
+
+# --- P1 (R90): un experimento del cliente nunca sale en el estudio público ---
+
+TYPED_LEADER = {**EXP, "query": "What's the best CRM for an agency like ours?", "brand": "HubSpot",
+                "brand_aliases": ["HubSpot CRM"], "competitors": ["Monday|monday.com", "Pipedrive"], "sources": [],
+                "created_at": datetime(2026, 12, 3, tzinfo=timezone.utc)}
+
+
+async def _typed_leader(store) -> tuple[int, str, dict]:
+    """El caso de P1, creado como lo crea el admin: el cliente escribe su marca (HubSpot), un alias y dos competidores,
+    deja las fuentes vacías, y su marca resulta la líder de B0."""
+    runs = [x for x in scenario() if x["code"] in ("B0", "SB")]
+    report = build_report(TYPED_LEADER, runs, aliases=AliasMap.for_experiment(
+        TYPED_LEADER["brand"], TYPED_LEADER["brand_aliases"], TYPED_LEADER["competitors"]))
+    eid, token = await store.create_experiment(
+        query=TYPED_LEADER["query"], brand=TYPED_LEADER["brand"], brand_aliases=TYPED_LEADER["brand_aliases"],
+        competitors=TYPED_LEADER["competitors"], sources=[], engine_mode="replay", model="claude-haiku-5-5",
+        tool_version="web_search_20260318", est_cost_usd=estimate_experiment_cost(0))
+    await store.save_report(eid, report)
+    await store.set_status(eid, "done")
+    return eid, token, report
+
+
+@pytest.mark.db
+async def test_a_client_whose_typed_brand_leads_the_baseline_is_never_published(store, tmp_path, monkeypatch,
+                                                                                capsys):
+    # Su reporte no se distingue del de un estudio (is_study): sin public_study, --export lo subiría al repo público,
+    # con su pregunta, su marca, sus competidores y el enlace secreto a su reporte.
+    eid, token, report = await _typed_leader(store)
+    assert is_study(report)
+    monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path))
+    out = tmp_path / "reports.json"
+    assert await asyncio.to_thread(create_study.main, ["--export", str(eid), "--out", str(out)]) == 1
+    assert await asyncio.to_thread(create_study.main, ["--publish", str(eid)]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert f"Cannot export: {NOT_STUDY.format(eid)}." in lines and f"Cannot publish: {NOT_STUDY.format(eid)}." in lines
+    assert not out.exists() and (await store.get_experiment(eid))["is_public"] is False
+    # El admin no ofrece listarlo, y rechaza el POST hecho a mano.
+    async with admin_client(admin_app(store, tmp_path)) as c:
+        await login(c)
+        page = (await c.get(f"/admin/experiments/{eid}")).text
+        r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": await csrf(c, "/admin"), "public": "1"})
+    assert "List in the study" not in page
+    assert r.status_code == 409 and NOT_LISTED in r.text
+    assert (await store.get_experiment(eid))["is_public"] is False
+    # Y /study no lo lista aunque esté marcado como público (por ejemplo, desde antes de este arreglo).
+    await store.set_public(eid, True)
+    page = (await _get(store, tmp_path)).text
+    assert NO_STUDY in page and token not in page and TYPED_LEADER["query"] not in html.unescape(page)
 
 
 @pytest.mark.parametrize("argv", (["--export", "1"], ["--out", "reports.json"],

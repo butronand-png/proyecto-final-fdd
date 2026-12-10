@@ -1,4 +1,5 @@
--- Esquema de Postgres 16. Todo con IF NOT EXISTS: se puede aplicar en cada arranque.
+-- Esquema de Postgres 16. Todo con IF NOT EXISTS: se puede aplicar en cada arranque, y una columna nueva va también
+-- en un ALTER TABLE ... ADD COLUMN IF NOT EXISTS, para que una base que ya existe la reciba al arrancar (R93).
 
 CREATE TABLE IF NOT EXISTS experiment (
     id            BIGSERIAL PRIMARY KEY,
@@ -17,11 +18,13 @@ CREATE TABLE IF NOT EXISTS experiment (
     tool_version  TEXT NOT NULL,
     est_cost_usd  NUMERIC(10, 4),
     is_public     BOOLEAN NOT NULL DEFAULT FALSE,
+    public_study  BOOLEAN NOT NULL DEFAULT FALSE,             -- lo creó scripts/create_study.py (R90)
     report        JSONB,
     error         TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at   TIMESTAMPTZ
 );
+ALTER TABLE experiment ADD COLUMN IF NOT EXISTS public_study BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS arm (
     id            BIGSERIAL PRIMARY KEY,
