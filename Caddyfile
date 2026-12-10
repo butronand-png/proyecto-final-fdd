@@ -24,4 +24,11 @@
 	}
 
 	reverse_proxy web:8000
+
+	# Without this block Caddy logs every 5xx (a 502 while web restarts, for instance) at ERROR with the visitor's IP,
+	# User-Agent and full URI, which includes the secret /r/{token} report links. A handled error is logged at DEBUG,
+	# below the default level, and the visitor still gets the same status.
+	handle_errors {
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
 }

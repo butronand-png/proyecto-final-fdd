@@ -114,7 +114,7 @@ On your machine, run the Python scripts with `uv run python -m scripts.NAME` aft
 
 ### Running the CRM study
 
-The study runs in live mode on your machine: set `ENGINE_MODE=live` and `ANTHROPIC_API_KEY` in `.env` and run `docker compose up -d` first. Its reports then go to the VPS as a file.
+The study runs in live mode on your machine: set `ENGINE_MODE=live` and `ANTHROPIC_API_KEY` in `.env` and run `docker compose up -d --build` first, so the worker and web run the current code and not an older image. Its reports then go to the VPS as a file.
 
 1. `uv run python -m scripts.create_study` checks the 10 questions and prints the plan and the estimated total, about 69 USD (10 experiments of 440 runs). In live mode it creates nothing without `--yes-spend`. In replay mode it creates and queues the experiments right away.
 2. `uv run python -m scripts.create_study --yes-spend` creates and queues the 10 experiments, and the worker runs them one at a time. About 69 USD is more than `MAX_DAILY_USD=40`, so the study pauses at the cap, and the experiments still in the queue pause too. To continue, press Resume on each paused experiment in `/admin` after 00:00 UTC, or sooner if you raise the cap for that day. If the script stops partway, the experiments it already printed are queued and spending: check `/admin` before you run it again.
@@ -193,17 +193,22 @@ docker compose start web worker
 - Only Caddy publishes ports to the internet (80 and 443). The web app (8000), Postgres (5432) and Redis (6379) are published on 127.0.0.1 only. Keep it that way.
 - `FORWARDED_ALLOW_IPS: "*"` in the web service lets uvicorn take the visitor's address from the `X-Forwarded-For` header that Caddy sets, replacing any value the visitor sent. That keeps the rate limits per visitor. Never publish the web port beyond 127.0.0.1, set `trusted_proxies` in the `Caddyfile` or put a CDN in front without revisiting `FORWARDED_ALLOW_IPS` first.
 - Caddy adds `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `Content-Security-Policy` with only `frame-ancestors 'none'`, and `Referrer-Policy: no-referrer`. It refuses request bodies over 1 MB.
-- The web app writes no access log: the Dockerfile starts uvicorn with `--no-access-log`, so no visitor's IP address reaches the logs. Don't add a `command:` to the web service in `compose.yaml`; it would drop that flag.
+- The web app writes no access log: the Dockerfile starts uvicorn with `--no-access-log`, so no visitor's IP address reaches the logs. Caddy's `handle_errors` block keeps its error log (a 502 while `web` restarts) free of the visitor's address and the URL too. Don't add a `command:` to the web service in `compose.yaml`; it would drop that flag.
 - In production the admin session cookie is sent only over HTTPS.
 
 ## Privacy requests (ARCO)
 
-The privacy notice tells people to write to `CONTACT_EMAIL` to access, rectify or cancel their data, to oppose its use or to withdraw their consent. Run these commands on the VPS from the repository's directory, with the person's address in place of `person@example.com`. Emails are stored in lowercase. Inside the quotes, write a `'` as `''` (`o''brien@example.com`).
+The privacy notice tells people to write to `CONTACT_EMAIL` to access, rectify or cancel their data, to oppose its use or to withdraw their consent. Run these commands on the VPS from the repository's directory. Emails are stored in lowercase.
+
+Each command asks for the person's address with `read` and hands it to psql as a variable, through stdin. Never paste an address into a double-quoted shell string: bash would run `$(...)` and backticks in it as root, and expand `$` in an address such as `ann$smith@example.com`. psql does not substitute variables in `-c`, so the SQL goes in through stdin. `:'email'` quotes the value for SQL. Type the address as it is, with no quotes or escapes.
 
 **Access:**
 
 ```bash
-docker compose exec -T db psql -U app app -c "SELECT email, company, consent_at FROM waitlist WHERE lower(email) = lower('person@example.com')"
+read -r -p 'Email: ' email
+docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" <<'SQL'
+SELECT email, company, consent_at FROM waitlist WHERE lower(email) = lower(:'email');
+SQL
 ```
 
 The row also holds the consent text they accepted and a hash of their IP address (never the address itself). `SELECT *` shows the whole row.
@@ -211,14 +216,27 @@ The row also holds the consent text they accepted and a hash of their IP address
 **Rectification:**
 
 ```bash
-docker compose exec -T db psql -U app app -c "UPDATE waitlist SET company = 'New company' WHERE lower(email) = lower('person@example.com')"
-docker compose exec -T db psql -U app app -c "UPDATE waitlist SET email = lower('new.address@example.com') WHERE lower(email) = lower('person@example.com')"
+read -r -p 'Email: ' email
+docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" <<'SQL'
+UPDATE waitlist SET company = 'New company' WHERE lower(email) = lower(:'email');
+SQL
+```
+
+```bash
+read -r -p 'Email: ' email
+read -r -p 'New email: ' new_email
+docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" -v new_email="$new_email" <<'SQL'
+UPDATE waitlist SET email = lower(:'new_email') WHERE lower(email) = lower(:'email');
+SQL
 ```
 
 **Cancellation, opposition or withdrawal of consent:**
 
 ```bash
-docker compose exec -T db psql -U app app -c "DELETE FROM waitlist WHERE lower(email) = lower('person@example.com')"
+read -r -p 'Email: ' email
+docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" <<'SQL'
+DELETE FROM waitlist WHERE lower(email) = lower(:'email');
+SQL
 ```
 
 psql answers `UPDATE 1` or `DELETE 1` when it found the entry, and `UPDATE 0` or `DELETE 0` when there was none. Deleted rows stay in the backups for up to 7 more days. Reply to the person by email from the `CONTACT_EMAIL` address, within the period the LFPDPPP sets. Entries are also deleted 12 months after consent by `scripts/purge_waitlist.sh`.

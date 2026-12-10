@@ -138,6 +138,15 @@ def test_caddyfile_caps_the_body_and_sets_the_security_headers():
     ]
 
 
+def test_caddyfile_handles_errors_so_caddy_never_logs_the_request():
+    """Sin handle_errors, cada 502 (reinicio de web, arranque) queda en el log de Caddy con remote_ip, User-Agent y el
+    URI completo, incluido /r/{token}. Un error manejado se registra en DEBUG, debajo del nivel por omisión."""
+    text = _caddyfile()
+    assert re.search(r'^handle_errors \{\nrespond "\{err\.status_code\} \{err\.status_text\}" \{err\.status_code\}\n\}$',
+                     text, re.M)
+    assert "log" not in {line.split()[0] for line in text.splitlines()}  # ni access log: no hay IP que guardar
+
+
 def test_caddyfile_trusts_no_proxy():
     """Sin trusted_proxies, Caddy reemplaza el X-Forwarded-For que mande el cliente; por eso web puede creerle."""
     assert "trusted_proxies" not in _caddyfile()
@@ -234,6 +243,31 @@ def test_readme_is_safe_to_publish():
     assert not [word for word in FORBIDDEN if word in text.lower()]
     assert re.search(r"/(?:Users|home)/\w", text) is None  # ninguna ruta local de una máquina
     assert NOT_AFFILIATED in "\n".join(text.splitlines()[:10])
+
+
+def test_readme_arco_commands_pass_the_address_as_a_psql_variable_not_in_a_shell_string():
+    """El correo lo escribe la persona: dentro de un -c "..." de bash, $(...), comillas invertidas y $var se expanden
+    como root. Va como variable de psql, leída con read y entregada por stdin (psql no sustituye variables en -c)."""
+    section = _readme().split("\n## Privacy requests (ARCO)", 1)[1].split("\n## ", 1)[0]
+    assert "-c \"" not in section and "lower('person" not in section
+    assert "read -r -p" in section
+    for statement in ("SELECT", "UPDATE", "DELETE"):
+        assert re.search(rf"^{statement} .*lower\(:'email'\)", section, re.M), statement
+    runs = [line for line in section.splitlines() if "<<'SQL'" in line]
+    assert len(runs) >= 4 and all('-v email="$email"' in line for line in runs)
+    assert "ON_ERROR_STOP=1" in section
+
+
+def test_readme_live_study_rebuilds_the_images_first():
+    """Las imágenes locales pueden ser de un commit viejo: un worker sin la guarda de modo gastaría con código anterior."""
+    section = _readme().split("### Running the CRM study", 1)[1].split("\n## ", 1)[0]
+    assert "docker compose up -d --build" in section
+    assert re.search(r"docker compose up -d(?! --build)", section) is None
+
+
+def test_readme_says_the_proxy_log_holds_no_visitor_data():
+    bullet = _readme().split("The web app writes no access log", 1)[1].split("\n", 1)[0]
+    assert "Caddy" in bullet and "handle_errors" in bullet
 
 
 def test_readme_covers_every_script_and_ends_with_the_spanish_summary():
