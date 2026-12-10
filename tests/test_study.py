@@ -1,8 +1,9 @@
 """El estudio público de CRMs: la agregación (`app.study.aggregate_study`), la página `/study` y
 `scripts/create_study.py`.
 
-La agregación usa el reporte de la Task 9 (`build_report(EXP, scenario(), aliases=AL)`) y reportes armados a mano para
-los desempates y los datos que faltan. La página y el script usan el Store real de pruebas (`db`), `MemoryQueue` y un
+La agregación usa el reporte de la Task 9 (`build_report(EXP, scenario(), aliases=AL)`), reportes armados desde sus
+corridas con el B0 de 60 del plan (`_five_sources`) para los empates, y reportes armados a mano para los demás
+desempates y los datos que faltan. La página y el script usan el Store real de pruebas (`db`), `MemoryQueue` y un
 pool de arq falso: nada llama a la API ni encola en Redis.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import httpx
+import psycopg
 import pytest
 
 import scripts.create_study as create_study
@@ -30,7 +32,7 @@ from app.web.main import WEB_DIR, create_app
 from app.web.security import MemoryHits
 from app.web.study import detectable_sentence, histogram, summary_sentences
 from tests.conftest import TEST_DSN
-from tests.test_report import AL, EXP, scenario, with_raws
+from tests.test_report import AL, EXP, run, scenario, with_raws
 from tests.test_web_report import NOTICES, _contrast, _recommend, _rows, _visible
 
 QUERIES = [
@@ -58,22 +60,46 @@ DAILY_CAP = ("The daily cap (40.00 USD) will pause the study; resume it after 00
 # Estudios del escenario de la Task 9 con hubspot, el líder de B0 (38 de 40), como marca analizada. Cada número es en
 # cuántas de las 30 corridas del brazo se recomienda a hubspot. En SAME la fuente con mayor efecto es la más recuperada
 # en B0 (g2.com, #1); en DIFFERENT es capterra.com (#3) y es detectable; en STILL también es capterra.com, pero su
-# efecto (−8 pts) no se detecta con esta muestra.
+# efecto (−8 pts) no se detecta con esta muestra; en QUIET vuelve a ser g2.com, y tampoco se detecta (−8 pts).
 PLACEBOS = {"PL:placebo-a.com": 29, "P16": 28}
 SAME = {"SRC:g2.com": 5, "SRC:capterra.com": 27, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
 DIFFERENT = {"SRC:g2.com": 27, "SRC:capterra.com": 5, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
 STILL = {"SRC:g2.com": 27, "SRC:capterra.com": 26, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
+QUIET = {"SRC:g2.com": 26, "SRC:capterra.com": 27, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
+HEADLINE = ("In {}, the source with the largest measured effect on the leader's recommendation rate was not the one "
+            "Claude retrieved most often.")
+NOISE_REST = "the rest may be run-to-run noise, so compare them with the placebo effects below."
 STUDY_EXP = {**EXP, "brand": "hubspot", "sources": [], "competitors": []}  # lo que deja el pipeline (R28)
 BINS_TO_ZERO = ["−80", "−70", "−60", "−50", "−40", "−30", "−20", "−10", "0"]
 
 
-def _study_report(ks: dict[str, int], query: str = QUERIES[0], *, raws: list[str] | None = None, day: int = 12) -> dict:
-    """Un reporte en modo estudio con los conteos de `ks`; `raws`, cómo escribió Claude a hubspot en B0."""
+def _study_report(ks: dict[str, int], query: str = QUERIES[0], *, raws: list[str] | None = None, day: int = 12,
+                  failed: tuple[str, ...] = ()) -> dict:
+    """Un reporte en modo estudio con los conteos de `ks`; `raws`, cómo escribió Claude a hubspot en B0. Los brazos
+    de `failed` no tienen corridas ok."""
     runs = _recommend(scenario(), "hubspot", ks)
     if raws:
         with_raws(runs, "hubspot", raws)
+    for x in runs:
+        if x["code"] in failed:
+            x["status"] = "error"
     exp = {**STUDY_EXP, "query": query, "created_at": datetime(2026, 12, day, tzinfo=timezone.utc)}
     return build_report(exp, runs, aliases=AliasMap.for_experiment("hubspot", [], []))
+
+
+def _five_sources(ks: dict[str, int], *, failed: tuple[str, ...] = ()) -> dict:
+    """Un reporte del estudio armado desde sus corridas con `build_report`, con el B0 de 60 corridas del plan: hubspot,
+    el líder, sale en 48. Las fuentes de `ks` son las 5 que Claude recuperó más en B0, en ese orden (la primera es la
+    #1). Cada una se bloquea en 30 corridas y hubspot sale en las primeras `ks[fuente]`, así que su efecto es
+    k/30 − 48/60. Las de `failed` no tienen corridas ok."""
+    runs = [run("B0", "baseline", i, ["hubspot"] if i < 48 else [], [s for j, s in enumerate(ks) if i < 60 - 5 * j],
+                dose=0) for i in range(60)]
+    for source, k in ks.items():
+        for i in range(30):
+            x = run(f"SRC:{source}", "source", i, ["hubspot"] if i < k else [], target=source, blocked=[source])
+            x["status"] = "error" if source in failed else "ok"
+            runs.append(x)
+    return build_report(STUDY_EXP, runs, aliases=AliasMap.for_experiment("hubspot", [], []))
 
 
 def _not_studies() -> list[dict]:
@@ -131,16 +157,72 @@ def test_with_the_main_source_changed_half_the_questions_differ():
     assert row["max_effect"] == pytest.approx(4 / 30 - 33 / 40) and row["top_by_effect_label"] == LABEL_MOVES
 
 
-def test_the_largest_effect_breaks_ties_by_the_smaller_q_then_by_name():
+def test_the_largest_effect_breaks_ties_by_the_smaller_q_then_by_rank_then_by_name():
     tied = [_source("b.com", 2, -0.30, 0.20), _source("c.com", 3, 0.30, 0.05, LABEL_MOVES),
             _source("a.com", 1, 0.1, 0.5)]
     row = aggregate_study([_report(tied)])["rows"][0]
     assert (row["top_by_effect"], row["max_effect"], row["top_by_effect_label"]) == ("c.com", 0.30, LABEL_MOVES)
-    same_q = [_source("b.com", 2, -0.30, 0.05), _source("a.com", 1, 0.30, 0.05)]
-    assert aggregate_study([_report(same_q)])["rows"][0]["top_by_effect"] == "a.com"
+    # Con la misma q gana la más recuperada en B0 aunque su nombre vaya después; una sin lugar en B0 va al final.
+    same_q = [_source("a.com", None, 0.30, 0.05), _source("b.com", 3, -0.30, 0.05), _source("c.com", 2, 0.30, 0.05)]
+    assert aggregate_study([_report(same_q)])["rows"][0]["top_by_effect"] == "c.com"
+    unranked = [_source("b.com", None, -0.30, 0.05), _source("a.com", None, 0.30, 0.05)]  # ninguna con lugar: nombre
+    assert aggregate_study([_report(unranked)])["rows"][0]["top_by_effect"] == "a.com"
     no_q = [_source("a.com", 1, 0.30, None), _source("z.com", 2, -0.30, 0.95)]  # sin q cuenta como 2
     row = aggregate_study([_report(no_q)])["rows"][0]
     assert (row["top_by_effect"], row["top_by_effect_freq_rank"], row["max_effect"]) == ("z.com", 2, -0.30)
+
+
+def test_when_the_most_retrieved_source_ties_the_largest_effect_the_question_does_not_differ():
+    # B0 48/60; g2.com (#1) y capterra.com (#3) con 15 de 30: el mismo efecto (−30 pts) y la misma q. Gana la más
+    # recuperada, así que la fila muestra g2.com y la pregunta no cuenta como distinta (el nombre no decide).
+    report = _five_sources({"g2.com": 15, "reddit.com": 24, "capterra.com": 15, "forbes.com": 25, "zapier.com": 23})
+    s = {x["source"]: x for x in report["sources"]}
+    assert (s["g2.com"]["diff"], s["g2.com"]["q"]) == (s["capterra.com"]["diff"], s["capterra.com"]["q"])
+    study = aggregate_study([report])
+    row = study["rows"][0]
+    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == ("g2.com", "g2.com", 1)
+    assert row["max_effect"] == pytest.approx(-0.30) and row["top_by_effect_label"] == LABEL_MOVES
+    assert (study["n_compared"], study["n_top_differs"], study["share_top_differs"]) == (1, 0, 0.0)
+
+
+def test_a_tie_of_opposite_sign_goes_to_the_smaller_q_then_to_the_rank_not_to_the_last_bit():
+    # k/30 − 48/60 con signo contrario: el mismo efecto en puntos, pero los flotantes difieren en el último bit.
+    # Con 18 y 30 de 30, zapier.com (#3) tiene la menor q y gana aunque su |diff| en flotantes sea el menor, su lugar
+    # peor y su nombre vaya después.
+    by_q = _five_sources({"g2.com": 18, "reddit.com": 24, "zapier.com": 30, "forbes.com": 24, "capterra.com": 25})
+    s = {x["source"]: x for x in by_q["sources"]}
+    assert (s["g2.com"]["diff"], s["zapier.com"]["diff"]) == (18 / 30 - 48 / 60, 30 / 30 - 48 / 60)
+    assert abs(s["g2.com"]["diff"]) > abs(s["zapier.com"]["diff"]) and s["zapier.com"]["q"] < s["g2.com"]["q"]
+    study = aggregate_study([by_q])
+    row = study["rows"][0]
+    assert (row["top_by_effect"], row["top_by_effect_freq_rank"], row["top_by_effect_label"]) == (
+        "zapier.com", 3, LABEL_MOVES)
+    assert row["max_effect"] == pytest.approx(0.20) and study["n_top_differs"] == 1
+    # Con 26 y 22 de 30 las dos q son 1.0: decide el lugar, y g2.com (#1) gana aunque su |diff| en flotantes sea el
+    # menor y su nombre vaya después del de capterra.com.
+    by_rank = _five_sources({"g2.com": 26, "reddit.com": 24, "capterra.com": 22, "forbes.com": 24, "zapier.com": 25})
+    s = {x["source"]: x for x in by_rank["sources"]}
+    assert (s["g2.com"]["diff"], s["capterra.com"]["diff"]) == (26 / 30 - 48 / 60, 22 / 30 - 48 / 60)
+    assert abs(s["capterra.com"]["diff"]) > abs(s["g2.com"]["diff"]) and s["capterra.com"]["q"] == s["g2.com"]["q"]
+    study = aggregate_study([by_rank])
+    assert (study["rows"][0]["top_by_effect"], study["n_compared"], study["n_top_differs"]) == ("g2.com", 1, 0)
+
+
+def test_a_question_whose_most_retrieved_source_has_no_effect_is_listed_but_not_compared():
+    # El brazo de g2.com (#1) no tuvo corridas ok: no se sabe si su efecto sería el mayor. La fila muestra el mayor
+    # efecto medido (capterra.com, detectable), pero la pregunta queda fuera de m y de k.
+    no_first = _five_sources({"g2.com": 15, "reddit.com": 24, "capterra.com": 15, "forbes.com": 25, "zapier.com": 23},
+                             failed=("g2.com",))
+    study = aggregate_study([no_first, _study_report(SAME)])
+    row = study["rows"][0]
+    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (
+        "g2.com", "capterra.com", 3)
+    assert row["top_by_effect_label"] == LABEL_MOVES and row["max_effect"] == pytest.approx(-0.30)
+    assert (study["n_queries"], study["n_compared"], study["n_top_differs"], study["share_top_differs"]) == (
+        2, 1, 0, 0.0)
+    assert (study["n_top_detectable"], study["n_differs_detectable"]) == (1, 0)
+    alone = aggregate_study([no_first])
+    assert (alone["n_compared"], alone["n_top_differs"], alone["share_top_differs"]) == (0, 0, None)
 
 
 def test_the_most_retrieved_source_is_the_lowest_rank_not_the_first_listed():
@@ -173,7 +255,7 @@ def test_missing_values_are_none_and_stay_out_of_the_share():
     assert aggregate_study(reports[1:])["share_top_differs"] is None  # ninguna pregunta tiene los dos valores
     assert aggregate_study([]) == {"n_queries": 0, "rows": [], "real_effects": [], "placebo_effects": [],
                                    "share_top_differs": None, "n_compared": 0, "n_top_differs": 0,
-                                   "n_top_detectable": 0}
+                                   "n_top_detectable": 0, "n_differs_detectable": 0}
 
 
 def test_placebo_effects_skip_arms_without_data():
@@ -216,20 +298,45 @@ def test_the_detectable_sentence(j, m, sentence):
 
 
 def test_the_summary_counts_the_questions_behind_the_share():
+    # La segunda frase cuenta, de las k preguntas que difieren, en cuántas se detecta el mayor efecto: SAME no difiere,
+    # así que su efecto detectable no cuenta; de DIFFERENT y STILL solo se detecta el de DIFFERENT. Las 3 se comparan
+    # (m == n_queries): no hay tercera frase.
     study = aggregate_study([_study_report(SAME), _study_report(DIFFERENT), _study_report(STILL)])
+    assert (study["n_compared"], study["n_top_differs"], study["n_top_detectable"], study["n_differs_detectable"]) == (
+        3, 2, 2, 1)
     assert summary_sentences(study) == [
-        "In 2 of 3 questions, the source with the largest measured effect on the leader's recommendation rate was "
-        "not the one Claude retrieved most often.",
-        "2 of these 3 largest effects were detectable at this sample size; the rest may be run-to-run noise, so "
-        "compare them with the placebo effects below.",
+        HEADLINE.format("2 of 3 questions"),
+        f"1 of these 2 largest effects was detectable at this sample size; {NOISE_REST}",
     ]
-    assert summary_sentences(aggregate_study([_study_report(SAME)]))[0] == (
-        "In 0 of 1 question, the source with the largest measured effect on the leader's recommendation rate was not "
-        "the one Claude retrieved most often.")
+    assert summary_sentences(aggregate_study([_study_report(SAME)])) == [
+        HEADLINE.format("0 of 1 question"), "That effect was detectable at this sample size."]
     nothing = aggregate_study([_report([_source("x.com", None, -0.3, 0.01, LABEL_MOVES)])])
     assert summary_sentences(nothing) == [
         "No question has both a source Claude retrieved in the baseline and a measured effect, so the two can't be "
         "compared."]
+
+
+def test_when_no_question_differs_the_second_sentence_counts_the_compared_ones():
+    # k == 0: la segunda frase cuenta sobre las m preguntas comparadas (SAME se detecta, QUIET no).
+    study = aggregate_study([_study_report(SAME), _study_report(QUIET)])
+    assert (study["n_compared"], study["n_top_differs"], study["n_top_detectable"], study["n_differs_detectable"]) == (
+        2, 0, 1, 0)
+    assert summary_sentences(study) == [
+        HEADLINE.format("0 of 2 questions"),
+        f"1 of these 2 largest effects was detectable at this sample size; {NOISE_REST}",
+    ]
+
+
+def test_the_questions_that_could_not_be_compared_get_a_third_sentence():
+    no_first = _study_report(DIFFERENT, failed=("SRC:g2.com",))  # la #1 sin corridas ok
+    one = aggregate_study([_study_report(SAME), _study_report(DIFFERENT), no_first])
+    assert summary_sentences(one) == [
+        HEADLINE.format("1 of 2 questions"), "That effect was detectable at this sample size.",
+        "The remaining 1 question could not be compared for lack of data."]
+    two = aggregate_study([_study_report(SAME), no_first, _report([])])  # la última sin fuentes
+    assert summary_sentences(two) == [
+        HEADLINE.format("0 of 1 question"), "That effect was detectable at this sample size.",
+        "The remaining 2 questions could not be compared for lack of data."]
 
 
 def test_histogram_bins_are_ten_points_wide_and_centered_on_zero():
@@ -363,9 +470,9 @@ async def test_the_summary_counts_the_questions_and_the_rows_go_newest_first(sto
     page = (await _get(store, tmp_path)).text
     text = _visible(page)
     assert "Claude Haiku 5.5 via API · 3 questions · 2026-12-13 to 2026-12-15" in text
-    assert ("In 2 of 3 questions, the source with the largest measured effect on the leader's recommendation rate "
-            "was not the one Claude retrieved most often. 2 of these 3 largest effects were detectable at this sample "
-            "size; the rest may be run-to-run noise, so compare them with the placebo effects below.") in text
+    assert (f"{HEADLINE.format('2 of 3 questions')} 1 of these 2 largest effects was detectable at this sample size; "
+            f"{NOISE_REST} Questions") in text  # sin tercera frase: la tarjeta termina ahí
+    assert "could not be compared" not in text
     rows = [row for row in _rows(page) if " Leader: " in row]
     assert rows == [
         f"{QUERIES[2]} Leader: hubspot Most retrieved: g2.com Spearman: −0.50 capterra.com Retrieved in baseline: #3 "
@@ -411,15 +518,33 @@ async def test_listed_experiments_that_are_not_studies_stay_off_the_page(store, 
 @pytest.mark.db
 async def test_the_hints_describe_the_measured_effect(store, tmp_path):
     # Con 30 corridas por brazo el mayor efecto puede ser ruido (R63), y los placebos de la gráfica no deberían mover
-    # nada: las explicaciones describen la medición, no dicen que bloquear una fuente cambió la tasa.
+    # nada: las explicaciones describen la medición, no dicen que bloquear una fuente cambió la tasa. El efecto tiene
+    # signo, así que "el mayor" es en valor absoluto; y P16 bloquea 16 dominios a la vez, no uno (R71).
     await _experiment(store, _study_report(SAME), public=True)
     text = _visible((await _get(store, tmp_path)).text)
-    assert ("Source with the largest effect: the tested source with the largest measured effect (the leader's "
-            "recommendation rate with it blocked minus the baseline rate), with its rank by retrieval and its effect "
-            "in percentage points.") in text
-    assert ("The measured effect of blocking each domain (the leader's rate with it blocked minus the baseline "
-            "rate), in 10-point bins.") in text
-    assert "changed" not in text.lower()
+    assert ("Source with the largest effect: the tested source whose measured effect (the leader's recommendation "
+            "rate with it blocked minus the baseline rate) is largest in absolute value, with its rank by retrieval "
+            "and its effect in percentage points.") in text
+    assert ("The measured effect of blocking each tested source and each set of placebo domains (the leader's rate "
+            "with them blocked minus the baseline rate), in 10-point bins. Each group adds up to 100%, so groups of "
+            "different sizes can be compared.") in text
+    assert "changed" not in text.lower() and "blocking each domain" not in text
+
+
+@pytest.mark.db
+async def test_a_question_that_could_not_be_compared_is_listed_but_not_counted(store, tmp_path):
+    # El brazo de g2.com (#1) no tuvo corridas ok: la fila sale con el mayor efecto medido, pero la pregunta no entra
+    # en "In k of m", y una tercera frase dice cuántas quedaron fuera (R69, R70).
+    await _experiment(store, _study_report(SAME, QUERIES[0], day=13), public=True, day=13)
+    await _experiment(store, _study_report(DIFFERENT, QUERIES[1], day=14, failed=("SRC:g2.com",)), public=True, day=14)
+    page = (await _get(store, tmp_path)).text
+    text = _visible(page)
+    assert "Claude Haiku 5.5 via API · 2 questions · 2026-12-13 to 2026-12-14" in text
+    assert (f"{HEADLINE.format('0 of 1 question')} That effect was detectable at this sample size. The remaining 1 "
+            "question could not be compared for lack of data. Questions") in text
+    rows = [row for row in _rows(page) if " Leader: " in row]
+    assert rows[0] == (f"{QUERIES[1]} Leader: hubspot Most retrieved: g2.com Spearman: no data capterra.com "
+                       "Retrieved in baseline: #3 Moves the leader's rate −78 pts")
 
 
 async def test_the_histogram_script_is_served_and_its_colors_are_readable(tmp_path):
@@ -537,6 +662,57 @@ async def test_replay_creates_and_enqueues_the_ten_questions(store, tmp_path, mo
     assert "daily cap" not in out  # la repetición no gasta: el tope no pausa nada
 
 
+class FlakyPool(FakePool):
+    """Un pool de arq que se cae en el tercer encolado, como Redis a media corrida."""
+
+    async def enqueue_job(self, *args, **kwargs):
+        if len(self.calls) == 2:
+            raise ConnectionError("Redis went away")
+        await super().enqueue_job(*args, **kwargs)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("fails_at", ["create", "enqueue"])
+async def test_a_failure_midway_says_which_experiments_are_already_queued(fails_at, store, tmp_path, monkeypatch,
+                                                                           capsys):
+    # En live, los experimentos ya encolados gastan aunque el ciclo se corte: cada uno se imprime en cuanto queda en la
+    # cola, y el corte dice cuántos fueron para que nadie vuelva a lanzar el estudio a ciegas (R72).
+    monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path, engine_mode="replay"))
+    if fails_at == "create":  # Postgres se reinicia en la tercera pregunta
+        pool = _fake_redis(monkeypatch)
+        create, calls = launch_mod.Store.create_experiment, []
+
+        async def flaky_create(self, **kw):
+            calls.append(kw["query"])
+            if len(calls) == 3:
+                raise psycopg.OperationalError("the connection is lost")
+            return await create(self, **kw)
+
+        monkeypatch.setattr(launch_mod.Store, "create_experiment", flaky_create)
+        error = "the connection is lost"
+    else:
+        pool = FlakyPool()
+
+        async def fake_create_pool(redis_settings):
+            return pool
+
+        monkeypatch.setattr(launch_mod, "create_pool", fake_create_pool)
+        error = "Redis went away"
+    assert await asyncio.to_thread(create_study.main, []) == 1
+    exps = sorted(await store.list_experiments(), key=lambda e: e["id"])
+    queued = exps[:2]  # al caerse Redis, la tercera ya existe sin encolar: el admin la muestra
+    assert [e["query"] for e in exps] == (QUERIES[:2] if fails_at == "create" else QUERIES[:3])
+    assert pool.calls == [(("experiment_job", e["id"]), {"_job_id": f"exp-{e['id']}"}) for e in queued]
+    assert pool.closed
+    out = capsys.readouterr().out.splitlines()
+    stop = out.index(f"Stopped after 2 of 10 questions: {error}")
+    assert out[stop - 2:] == [
+        *(f"Experiment {e['id']} queued: http://localhost:8000/r/{e['public_token']}" for e in queued),
+        f"Stopped after 2 of 10 questions: {error}",
+        "The experiments above are already queued; check /admin before running again.",
+    ]
+
+
 @pytest.mark.db
 async def test_publish_refuses_unless_every_experiment_is_done_with_a_report(store, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path))
@@ -604,6 +780,48 @@ async def test_export_with_an_experiment_that_cannot_be_dumped_writes_nothing(st
     assert f"Cannot export: experiment {running} is not done (status 'running')." in out
     assert "No file was written." in out
     assert list(out_dir.iterdir()) == []  # ni el archivo ni un temporal
+
+
+@pytest.mark.db
+async def test_export_refuses_an_experiment_that_is_not_a_study(store, tmp_path, monkeypatch, capsys):
+    # El paso 3 sube el archivo al repo, que es público: un experimento del cliente no entra aunque esté listado, ni
+    # su enlace secreto (R73b). Como --publish, es todo o nada.
+    monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path / "settings"))
+    study, _ = await _experiment(store, _study_report(SAME), public=True)
+    others = [(await _experiment(store, report, public=True))[0] for report in _not_studies()]
+    out_dir = tmp_path / "study"
+    out_dir.mkdir()
+    argv = ["--export", str(study), *map(str, others), "--out", str(out_dir / "reports.json")]
+    assert await asyncio.to_thread(create_study.main, argv) == 1
+    out = capsys.readouterr().out.splitlines()
+    for exp_id in others:
+        assert (f"Cannot export: experiment {exp_id} is not in study mode (no sources, and the baseline leader as the "
+                "analyzed brand).") in out
+    assert "No file was written." in out
+    assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.db
+async def test_export_includes_the_unlisted_studies_and_names_them(store, tmp_path, monkeypatch, capsys):
+    # El plan exporta las 10 preguntas, también las que no se listan por una alerta de calidad: salen con
+    # is_public=false, y el script avisa que sus enlaces quedan en el archivo.
+    monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path))
+    listed, _ = await _experiment(store, _study_report(SAME, QUERIES[0]), public=True)
+    held = [(await _experiment(store, _study_report(ks, q)))[0] for ks, q in ((DIFFERENT, QUERIES[1]),
+                                                                              (STILL, QUERIES[2]))]
+    out = tmp_path / "reports.json"
+    assert await asyncio.to_thread(create_study.main, ["--export", str(listed), "--out", str(out)]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"Wrote 1 experiment to {out}."]  # todas listadas: sin aviso
+    argv = ["--export", str(listed), *map(str, held), "--out", str(out)]
+    assert await asyncio.to_thread(create_study.main, argv) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"Wrote 3 experiments to {out}.",
+        f"Exported unlisted: {held[0]}, {held[1]}. Their report links are in the file, so anyone who can read the repo "
+        "can open them.",
+    ]
+    dumps = json.loads(out.read_text(encoding="utf-8"))
+    assert [(d["query"], d["is_public"]) for d in dumps] == [(QUERIES[0], True), (QUERIES[1], False),
+                                                             (QUERIES[2], False)]
 
 
 @pytest.mark.parametrize("argv", (["--export", "1"], ["--out", "reports.json"],

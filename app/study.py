@@ -6,9 +6,12 @@ dos listas de efectos, los de las fuentes y los de los placebos.
 """
 from __future__ import annotations
 
+import math
+
 from app.report import LABEL_MOVES
 
-NO_Q = 2  # una fuente sin q pierde los empates contra cualquiera que lo tenga (q <= 1)
+DIGITS = 9  # |diff| se compara redondeado: k/30 − k0/60 de signo contrario difiere a veces solo en el último bit
+NO_Q = 2  # en un empate de |diff|, una fuente sin q pierde contra cualquiera que la tenga (q <= 1)
 
 
 def _top_by_frequency(sources: list[dict]) -> dict | None:
@@ -18,12 +21,28 @@ def _top_by_frequency(sources: list[dict]) -> dict | None:
 
 
 def _top_by_effect(sources: list[dict]) -> dict | None:
-    """La fuente con el mayor efecto en valor absoluto; empates por la menor q y luego por nombre. None si ninguna
-    fuente tiene efecto (todas sin corridas ok)."""
+    """La fuente con el mayor efecto en valor absoluto, redondeado a `DIGITS` decimales para que el ruido de los
+    flotantes no decida. Los empates van a la menor q, luego a la más recuperada en B0 (una sin lugar va al final) y
+    luego por nombre: si la #1 empata el mayor efecto, es ella. None si ninguna fuente tiene efecto (todas sin
+    corridas ok)."""
     measured = [s for s in sources if s["diff"] is not None]
     if not measured:
         return None
-    return min(measured, key=lambda s: (-abs(s["diff"]), NO_Q if s["q"] is None else s["q"], s["source"]))
+    return min(measured, key=lambda s: (-round(abs(s["diff"]), DIGITS), NO_Q if s["q"] is None else s["q"],
+                                        math.inf if s["freq_rank"] is None else s["freq_rank"], s["source"]))
+
+
+def _comparable(sources: list[dict]) -> bool:
+    """Si la pregunta entra en la cuenta de `share_top_differs`: la más recuperada en B0 tiene efecto medido (y por
+    eso hay un mayor efecto). Si su brazo no tuvo corridas ok, no se sabe si su efecto sería el mayor: la fila sale en
+    la tabla, pero no se compara."""
+    by_freq = _top_by_frequency(sources)
+    return by_freq is not None and by_freq["diff"] is not None
+
+
+def _detectable(rows: list[dict]) -> int:
+    """En cuántas filas el mayor efecto lleva la etiqueta "Moves your rate"."""
+    return sum(1 for r in rows if r["top_by_effect_label"] == LABEL_MOVES)
 
 
 def _brand_display(report: dict) -> str:
@@ -51,21 +70,23 @@ def _row(report: dict) -> dict:
 def aggregate_study(reports: list[dict]) -> dict:
     """Una fila por reporte, en el orden de entrada, y los efectos de todas las fuentes y de todos los placebos.
 
-    `share_top_differs` es la fracción de las preguntas en las que la fuente con el mayor efecto no es la más
-    recuperada en B0, entre las que tienen las dos; None si ninguna las tiene. Junto a ella van los conteos que la
-    forman: `n_compared` (esas preguntas), `n_top_differs` (en cuántas difieren) y `n_top_detectable` (en cuántas
-    ese mayor efecto lleva la etiqueta "Moves your rate").
+    `share_top_differs` es la fracción de las preguntas comparadas en las que la fuente con el mayor efecto no es la
+    más recuperada en B0; None si no se compara ninguna. Se compara una pregunta si hay un mayor efecto y la #1 por
+    frecuencia tiene el suyo (`_comparable`); las demás siguen en `rows`. Junto a ella van los conteos que la forman:
+    `n_compared` (m, las comparadas), `n_top_differs` (k, en cuántas difieren), `n_top_detectable` (de las m, en
+    cuántas el mayor efecto lleva la etiqueta "Moves your rate") y `n_differs_detectable` (lo mismo, de las k).
     """
     rows = [_row(r) for r in reports]
-    compared = [r for r in rows if r["top_by_effect"] is not None and r["top_by_frequency"] is not None]
-    differs = sum(1 for r in compared if r["top_by_effect"] != r["top_by_frequency"])
+    compared = [row for row, r in zip(rows, reports, strict=True) if _comparable(r["sources"])]
+    differs = [r for r in compared if r["top_by_effect"] != r["top_by_frequency"]]
     return {
         "n_queries": len(reports),
         "rows": rows,
         "real_effects": [s["diff"] for r in reports for s in r["sources"] if s["diff"] is not None],
         "placebo_effects": [p["diff"] for r in reports for p in r["placebos"] if p["diff"] is not None],
-        "share_top_differs": differs / len(compared) if compared else None,
+        "share_top_differs": len(differs) / len(compared) if compared else None,
         "n_compared": len(compared),
-        "n_top_differs": differs,
-        "n_top_detectable": sum(1 for r in compared if r["top_by_effect_label"] == LABEL_MOVES),
+        "n_top_differs": len(differs),
+        "n_top_detectable": _detectable(compared),
+        "n_differs_detectable": _detectable(differs),
     }

@@ -8,15 +8,21 @@ Sin --publish ni --export, crea un experimento en modo estudio (sin marca, compe
 de `data/study/crm_queries.txt` y lo encola para el worker, por el mismo camino que `scripts/launch.py` y el admin
 (`app.queue.create_and_enqueue`). Valida todas las preguntas antes de crear alguna y siempre imprime la estimación
 total. En modo `live` sin --yes-spend solo imprime el plan y sale con 0, sin abrir la base ni la cola. Si el total
-pasa de MAX_DAILY_USD, avisa que el tope diario pausará el estudio (en `replay` no se gasta: no hay aviso).
+pasa de MAX_DAILY_USD, avisa que el tope diario pausará el estudio (en `replay` no se gasta: no hay aviso). Imprime
+cada experimento en cuanto queda encolado; si crear o encolar uno falla, dice cuántos ya están en la cola (en `live`
+ya gastan) y sale con 1, para que nadie vuelva a lanzar el estudio sin revisar el admin.
 
 --publish lista esos experimentos en el estudio público (`is_public`). Si alguno no existe, no terminó, no tiene
 reporte o no es del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada), no lista ninguno y
 sale con 1.
 
 --export escribe un arreglo JSON con el volcado de cada experimento (`Store.dump_experiment`), el que lee
-`scripts/import_reports.py` para llevar el estudio a otra máquina. Si alguno no se puede volcar, no escribe nada y
-sale con 1. El archivo se escribe en un temporal del mismo directorio y luego se renombra (`os.replace`).
+`scripts/import_reports.py` para llevar el estudio a otra máquina. El paso 3 del plan sube ese archivo al repo, que
+es público, así que acepta las mismas que --publish, todos o ninguno: si alguno no existe, no terminó, no tiene
+reporte o no es del estudio, no escribe nada y sale con 1. Los del estudio sin listar sí se exportan (el plan exporta
+las 10 preguntas, también las retenidas por una alerta de calidad) y conservan is_public=false; al final dice cuáles
+son, porque sus enlaces quedan en el archivo. Se escribe en un temporal del mismo directorio y luego se renombra
+(`os.replace`).
 
 El script nunca llama a la API: las corridas las hace el worker.
 """
@@ -38,6 +44,7 @@ QUERIES = Path(__file__).resolve().parent.parent / "data" / "study" / "crm_queri
 DAILY_CAP = ("The daily cap ({:.2f} USD) will pause the study; resume it after 00:00 UTC or raise MAX_DAILY_USD for "
              "this run.")
 NOT_STUDY = "experiment {} is not in study mode (no sources, and the baseline leader as the analyzed brand)"
+DEMO_NOTE = " (with the arms recorded in demo.json)"
 
 
 def read_queries(path: Path) -> list[str]:
@@ -57,24 +64,33 @@ def study_inputs(queries: list[str], settings: Settings) -> list[ExperimentInput
     return inputs
 
 
-async def create_study(*, store: Store, pool, settings: Settings, inputs: list[ExperimentInputs],
-                       base_url: str) -> list[tuple[int, str, bool]]:
+async def create_study(*, store: Store, pool, settings: Settings, inputs: list[ExperimentInputs], base_url: str) -> int:
     """Crea y encola un experimento por pregunta, en orden, en `pool` (un pool de arq) con `scripts.launch.launch`.
 
-    Devuelve, de cada uno, (id, URL del reporte, si usó los brazos grabados de la demo).
+    Imprime cada uno en cuanto queda encolado: en `live` ya gasta aunque el ciclo se corte después. Si crear o encolar
+    uno falla (Postgres o Redis a media corrida), dice cuántos quedaron encolados, no sigue y devuelve 1; si no, 0.
     """
-    return [await launch(store=store, queue=pool, settings=settings, inputs=x, base_url=base_url) for x in inputs]
+    for i, x in enumerate(inputs):
+        try:
+            exp_id, url, recorded = await launch(store=store, queue=pool, settings=settings, inputs=x,
+                                                 base_url=base_url)
+        except Exception as e:  # sin traceback: lo que importa es cuántos quedaron en la cola
+            print(f"Stopped after {i} of {len(inputs)} questions: {str(e) or type(e).__name__}", flush=True)
+            print("The experiments above are already queued; check /admin before running again.", flush=True)
+            return 1
+        print(f"Experiment {exp_id} queued: {url}" + (DEMO_NOTE if recorded else ""), flush=True)
+    return 0
 
 
-async def _create_all(settings: Settings, inputs: list[ExperimentInputs], base_url: str) -> list[tuple[int, str, bool]]:
+async def _create_all(settings: Settings, inputs: list[ExperimentInputs], base_url: str) -> int:
     async with open_store(settings) as store, open_arq_pool(settings) as pool:
         return await create_study(store=store, pool=pool, settings=settings, inputs=inputs, base_url=base_url)
 
 
-async def _dumps(store: Store, ids: list[int], *, study: bool = False) -> tuple[list[dict], list[str]]:
-    """El volcado de cada experimento y, aparte, por qué no se pudo volcar alguno: no existe, no terminó o no tiene
-    reporte. Para listarlo en el estudio (`study`), además tiene que ser del estudio (`is_study`): `/study` no
-    muestra otros, y su enlace secreto no debe quedar público."""
+async def _dumps(store: Store, ids: list[int]) -> tuple[list[dict], list[str]]:
+    """El volcado de cada experimento y, aparte, por qué no se puede listar ni exportar alguno: no existe, no terminó,
+    no tiene reporte o no es del estudio (`is_study`). `/study` no muestra otros, y el archivo de --export va al repo
+    público: el enlace secreto de un experimento del cliente no debe quedar en ninguno de los dos."""
     dumps, problems = [], []
     for exp_id in ids:
         try:
@@ -82,7 +98,7 @@ async def _dumps(store: Store, ids: list[int], *, study: bool = False) -> tuple[
         except ValueError as e:
             problems.append(str(e))
             continue
-        if study and not is_study(dump["report"]):
+        if not is_study(dump["report"]):
             problems.append(NOT_STUDY.format(exp_id))
         else:
             dumps.append(dump)
@@ -91,7 +107,7 @@ async def _dumps(store: Store, ids: list[int], *, study: bool = False) -> tuple[
 
 async def _publish(settings: Settings, ids: list[int]) -> list[str]:
     async with open_store(settings) as store:
-        _, problems = await _dumps(store, ids, study=True)
+        _, problems = await _dumps(store, ids)
         if not problems:
             for exp_id in ids:
                 await store.set_public(exp_id, True)
@@ -126,9 +142,7 @@ def _create_main(settings: Settings, yes_spend: bool, base_url: str) -> int:
         if not yes_spend:
             print("Live mode: nothing was created. Pass --yes-spend to launch the study.")
             return 0
-    for exp_id, url, recorded in asyncio.run(_create_all(settings, inputs, base_url)):
-        print(f"Experiment {exp_id} queued: {url}" + (" (with the arms recorded in demo.json)" if recorded else ""))
-    return 0
+    return asyncio.run(_create_all(settings, inputs, base_url))
 
 
 def _publish_main(settings: Settings, ids: list[int]) -> int:
@@ -156,6 +170,10 @@ def _export_main(settings: Settings, ids: list[int], out: Path) -> int:
         print(f"Cannot write {out}: {e}")
         return 1
     print(f"Wrote {len(dumps)} experiment{'' if len(dumps) == 1 else 's'} to {out}.")
+    unlisted = [exp_id for exp_id, dump in zip(ids, dumps, strict=True) if not dump["is_public"]]
+    if unlisted:
+        print(f"Exported unlisted: {', '.join(map(str, unlisted))}. Their report links are in the file, so anyone who "
+              "can read the repo can open them.")
     return 0
 
 
@@ -163,7 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--publish", nargs="+", type=int, metavar="ID", help="lista estos experimentos en /study")
-    action.add_argument("--export", nargs="+", type=int, metavar="ID", help="escribe sus volcados en --out")
+    action.add_argument("--export", nargs="+", type=int, metavar="ID",
+                        help="escribe en --out los volcados de estos experimentos del estudio (terminados, con "
+                             "reporte); el archivo va al repo público")
     ap.add_argument("--out", type=Path, help="el archivo .json de --export")
     ap.add_argument("--yes-spend", action="store_true", help="confirma el gasto en modo live")
     ap.add_argument("--base-url", default="http://localhost:8000")

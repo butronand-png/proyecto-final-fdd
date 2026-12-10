@@ -43,13 +43,13 @@
       </tbody>
     </table>
   </div>
-  <p class="hint">Most retrieved: the domain Claude retrieved in the most baseline runs. Source with the largest effect: the tested source with the largest measured effect (the leader's recommendation rate with it blocked minus the baseline rate), with its rank by retrieval and its effect in percentage points. Spearman: the correlation between how often Claude retrieved each tested source in the baseline and the size of its effect. Each question links to its full report.</p>
+  <p class="hint">Most retrieved: the domain Claude retrieved in the most baseline runs. Source with the largest effect: the tested source whose measured effect (the leader's recommendation rate with it blocked minus the baseline rate) is largest in absolute value, with its rank by retrieval and its effect in percentage points. Spearman: the correlation between how often Claude retrieved each tested source in the baseline and the size of its effect. Each question links to its full report.</p>
 </section>
 
 {% if histogram %}{% set real, placebo = histogram.series %}
 <section class="card">
   <h2>Effects of tested sources and placebos</h2>
-  <p class="hint">The measured effect of blocking each domain (the leader's rate with it blocked minus the baseline rate), in 10-point bins. Each group adds up to 100%, so groups of different sizes can be compared.</p>
+  <p class="hint">The measured effect of blocking each tested source and each set of placebo domains (the leader's rate with them blocked minus the baseline rate), in 10-point bins. Each group adds up to 100%, so groups of different sizes can be compared.</p>
   <div class="chart" id="study-chart-box" hidden><canvas id="study-chart" role="img" aria-label="Share of the effects of tested sources and of placebos in each 10-point bin. The table below has the same numbers."></canvas></div>
   <script type="application/json" id="study-data">{{ histogram|tojson }}</script>
   <div class="table-wrap">

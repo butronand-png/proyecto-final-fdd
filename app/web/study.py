@@ -1,5 +1,5 @@
 """La página del estudio público (`/study`): las preguntas que el admin listó, una fila por pregunta con el enlace a su
-reporte, dos frases que las resumen y el histograma de los efectos de las fuentes contra los de los placebos.
+reporte, las frases que las resumen y el histograma de los efectos de las fuentes contra los de los placebos.
 
 Lista los experimentos terminados, públicos y con reporte (`Store.public_reports`), del más reciente al más viejo, y
 de ellos solo los del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada). La agregación es
@@ -55,18 +55,26 @@ def study_view(experiments: list[dict]) -> dict[str, Any]:
 
 
 def summary_sentences(study: dict) -> list[str]:
-    """La frase de `share_top_differs`, con los conteos que la forman, y cuántos de esos mayores efectos se detectan."""
+    """La frase de `share_top_differs` con los conteos que la forman (k de m); cuántos de esos k mayores efectos se
+    detectan, o de los m si k es 0 (R70): sin efectos reales, k/m ronda 0.8 por azar con 5 fuentes, así que k solo
+    dice algo junto a cuántos se detectan; y, si alguna pregunta no se pudo comparar, cuántas."""
     m, k = study["n_compared"], study["n_top_differs"]
     if m == 0:
         return ["No question has both a source Claude retrieved in the baseline and a measured effect, so the two "
                 "can't be compared."]
-    return [f"In {k} of {m} question{'' if m == 1 else 's'}, the source with the largest measured effect on the "
-            "leader's recommendation rate was not the one Claude retrieved most often.",
-            detectable_sentence(study["n_top_detectable"], m)]
+    sentences = [f"In {k} of {m} question{'' if m == 1 else 's'}, the source with the largest measured effect on the "
+                 "leader's recommendation rate was not the one Claude retrieved most often.",
+                 detectable_sentence(study["n_differs_detectable"], k) if k else
+                 detectable_sentence(study["n_top_detectable"], m)]
+    if (rest := study["n_queries"] - m) > 0:
+        sentences.append(f"The remaining {rest} question{'' if rest == 1 else 's'} could not be compared for lack of "
+                         "data.")
+    return sentences
 
 
 def detectable_sentence(j: int, m: int) -> str:
-    """Cuántos de los `m` mayores efectos llevan la etiqueta "Moves your rate" (`j`). Los demás pueden ser ruido."""
+    """Cuántos de `m` mayores efectos (los de las preguntas que difieren, o los de todas las comparadas) llevan la
+    etiqueta "Moves your rate" (`j`). Los demás pueden ser ruido."""
     if m == 1:
         if j:
             return "That effect was detectable at this sample size."
