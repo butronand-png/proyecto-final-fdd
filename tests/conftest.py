@@ -1,4 +1,5 @@
-"""Fixtures compartidos: base de pruebas `app_test` (nunca la base `app`; `require_a_test_database` lo hace cumplir)."""
+"""Fixtures compartidos: base de pruebas `app_test` (nunca la base `app`; `require_a_test_database` lo hace cumplir) y
+pruebas aisladas del .env y del entorno del desarrollador (R92)."""
 from __future__ import annotations
 
 import os
@@ -8,10 +9,30 @@ import pytest
 import pytest_asyncio
 from psycopg.conninfo import make_conninfo
 
+from app.config import Settings, get_settings
 from app.store import Store
 
 TEST_DSN = os.environ.get("TEST_DATABASE_URL", "postgresql://app:app@localhost:5432/app_test")
 _HINT = "docker compose up -d db"
+# Las variables que Settings leería del entorno: una por campo, sin distinguir mayúsculas, como pydantic-settings.
+_SETTINGS_VARS = {name.upper() for name in Settings.model_fields}
+
+
+@pytest.fixture(autouse=True)
+def _without_the_developers_settings(monkeypatch):
+    """R92: ninguna prueba lee el .env del desarrollador ni su entorno para los campos de Settings. Settings lee .env
+    desde el directorio de trabajo, y para el estudio ese .env lleva ENGINE_MODE=live y la llave de la API.
+
+    Cada prueba arranca sin esas variables, sin .env y sin el Settings que get_settings() guardó antes (app.worker lo
+    llama al importarse); la que necesita un valor lo pasa explícito. Así, Settings() y get_settings() dan siempre los
+    valores por omisión: replay y sin llave."""
+    for name in list(os.environ):
+        if name.upper() in _SETTINGS_VARS:
+            monkeypatch.delenv(name)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 def require_a_test_database(dsn: str) -> None:
