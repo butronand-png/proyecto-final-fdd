@@ -293,7 +293,7 @@ async def test_redis_hits_sends_incr_and_expire_nx_in_one_transaction():
 
 @pytest.mark.parametrize("environment, secure", [("dev", False), ("prod", True)])
 async def test_session_cookie_is_httponly_lax_and_secure_in_prod(tmp_path, environment, secure):
-    app = create_app(_settings(tmp_path, environment=environment, secret_key="k" * 40), queue=MemoryQueue())
+    app = create_app(_settings(tmp_path, environment=environment, secret_key="k" * 40, contact_email="ops@example.org"), queue=MemoryQueue())
     async with _client(app) as c:
         cookie = (await c.get("/admin/login")).headers["set-cookie"]
     attrs = [a.strip().lower() for a in cookie.split(";")[1:]]

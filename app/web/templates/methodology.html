@@ -1,0 +1,81 @@
+{% extends "public.html" %}
+{% block title %}Methodology · {{ product_name }}{% endblock %}
+{% block content %}
+<h1>Methodology</h1>
+
+<section class="card">
+  <h2>What one experiment does</h2>
+  <p>An experiment asks Claude one buying question many times with web search, and records which brands it recommends and which pages it retrieves. It then repeats the question while blocking one source at a time and compares the recommendation rate with the unblocked baseline.</p>
+</section>
+
+<section class="card">
+  <h2>Arms and runs</h2>
+  <p>Each arm is a set of repeated runs of the same question under one condition. With 10 sources an experiment has 590 runs. The public study, which has no customer sources, has 440.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Arm</th><th scope="col">What it blocks</th><th scope="col">Runs</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">B0</th><td>Nothing; web search on. The baseline.</td><td class="num">60</td></tr>
+        <tr><th scope="row">SB</th><td>The search tool is off, so Claude answers from memory.</td><td class="num">20</td></tr>
+        <tr><th scope="row">SRC:&lt;source&gt;</th><td>One source you give us, up to 10. In the public study, one arm for each of the 5 domains Claude retrieved most in B0.</td><td class="num">30 each</td></tr>
+        <tr><th scope="row">D2, D4, D8, D16</th><td>The 2, 4, 8 and 16 domains Claude retrieved most in B0. These make the dose curve.</td><td class="num">30 each</td></tr>
+        <tr><th scope="row">PL:&lt;domain&gt;</th><td>A plausible domain that did not appear in B0. Two arms. A placebo for one source.</td><td class="num">30 each</td></tr>
+        <tr><th scope="row">P16</th><td>16 plausible domains that did not appear in B0. A placebo for the dose curve.</td><td class="num">30</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>B0 and SB run first, and B0 decides the other arms. Inside each phase the order of the runs is shuffled.</p>
+</section>
+
+<section class="card">
+  <h2>Placebos</h2>
+  <p>A placebo arm blocks domains that Claude did not retrieve for this question, so blocking them should change nothing. Its effect is shown like the effect of a source, as a reference for ordinary run-to-run variation. If a placebo moves the rate as much as a source does, read that source's effect with care.</p>
+</section>
+
+<section class="card">
+  <h2>Statistics</h2>
+  <ul>
+    <li><strong>Rates</strong> are the share of runs in which Claude recommended a brand, with Wilson 95% intervals.</li>
+    <li><strong>The effect of a source</strong> is the rate without that source minus the rate in B0, with a Newcombe 95% interval for the difference.</li>
+    <li><strong>The p-value</strong> comes from the two-sided Fisher exact test.</li>
+    <li><strong>Several sources, several tests:</strong> the Benjamini-Hochberg procedure is applied across the sources of the experiment, and the result is the q-value. Placebos are not part of that family.</li>
+    <li><strong>The dose curve</strong> shows the rate at 0 (B0), 2, 4, 8 and 16 blocked domains, with Wilson intervals, and a Cochran-Armitage test for a trend. Benjamini-Hochberg is applied across the brands of the curve.</li>
+    <li><strong>Frequency versus cause:</strong> each source is ranked by how often Claude retrieved it in B0, next to its effect. With at least 3 sources retrieved in B0 we report the Spearman correlation between the two. A source that does not appear in B0 is marked “not retrieved in baseline”.</li>
+  </ul>
+</section>
+
+<section class="card">
+  <h2>Labels</h2>
+  <p>Each source gets one label:</p>
+  <ul>
+    <li><strong>{{ labels[0] }}</strong>: q is below 0.10.</li>
+    <li><strong>{{ labels[1] }}</strong>: q is 0.10 or above, and the effect is at least 10 points in absolute value.</li>
+    <li><strong>{{ labels[2] }}</strong>: in every other case.</li>
+  </ul>
+  <p>In the public study the analyzed brand is the leader, so the first label reads “Moves the leader's rate”.</p>
+</section>
+
+<section class="card">
+  <h2>Quality checks</h2>
+  <p>Every report shows the search rate, the errors, the cost and two alerts: leaks above 2% in any arm, and answers cut off by the length limit above 5%.</p>
+</section>
+
+<section class="card">
+  <h2>Limits</h2>
+  <ul>
+    <li>We measure Claude Haiku 5.5 through the API with web search. We do not measure the Claude apps or other AI assistants, and a result for one model says little about another.</li>
+    <li>With 30 runs per arm, only effects of about 30 points are reliably detectable. A smaller effect can be real and still not show.</li>
+    <li>Answers change over time, so a measurement describes the day it was made.</li>
+  </ul>
+</section>
+
+<section class="card">
+  <h2>How blocking works</h2>
+  <p>We block a domain by giving the search tool the domain and its <code>www.</code> variant. The tool's documentation says a domain also covers its subdomains.</p>
+  <p>A source given as a path, for example <code>g2.com/categories/crm</code>, is sent to the search tool as a path. A dedicated test is still verifying that the tool honors paths. Meanwhile, every report measures leaks for each arm, that is, runs that still retrieved a blocked page, and flags any arm above 2%. Read the leak rate of a path source before you read its effect.</p>
+</section>
+
+{% include "_disclaimers.html" %}
+{% endblock %}

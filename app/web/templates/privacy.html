@@ -1,0 +1,28 @@
+{% extends "public.html" %}
+{% block title %}Privacy notice · {{ product_name }}{% endblock %}
+{% block content %}
+<h1>Privacy notice</h1>
+<section class="card prose">
+  <h2>Who is responsible</h2>
+  <p>André Butrón, Mexico, is responsible for your personal data. This notice follows the Ley Federal de Protección de Datos Personales en Posesión de los Particulares (LFPDPPP).</p>
+
+  <h2>What we keep</h2>
+  <p>When you join the waitlist we keep:</p>
+  <ul>
+    <li>your email address;</li>
+    <li>your company, if you give it (optional);</li>
+    <li>the date of consent (when you ticked the box);</li>
+    <li>a hashed IP address: a one-way code from which we cannot recover your IP address. We use it to limit repeated sign-ups.</li>
+  </ul>
+
+  <h2>Why</h2>
+  <p>Only to contact you about this product. We do not sell your data. Our hosting provider stores it on our behalf.</p>
+
+  <h2>How long</h2>
+  <p>12 months from the date of your consent, then we delete it.</p>
+
+  <h2>Your rights (ARCO)</h2>
+  <p>You have the ARCO rights: access to your data, rectification of it, cancellation of it, and opposition to its use. To use any of them, write to {% include "_contact.html" %}.</p>
+</section>
+<!-- revisar con abogado -->
+{% endblock %}

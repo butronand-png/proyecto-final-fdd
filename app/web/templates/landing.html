@@ -1,0 +1,51 @@
+{% extends "public.html" %}
+{% block title %}{{ product_name }} · Which sources move Claude's recommendation{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Which sources actually move Claude's recommendation?</h1>
+  <p class="lead">Dashboards show which pages appear in AI answers. We block them one at a time and measure which ones change whether Claude recommends you.</p>
+  <p>For B2B SaaS challengers deciding where to invest PR and review-site budgets.</p>
+  <p><a class="button" href="#waitlist">Join the waitlist</a></p>
+</section>
+
+<section class="card">
+  <h2>What one experiment is</h2>
+  <p>You bring up to 10 sources you invest in or plan to invest in, as domains or pages. We ask Claude your buying question many times with web search, then block each source separately, alongside placebo sources that should change nothing.</p>
+  <p>You get each source's effect on your recommendation rate, with an interval and a label, plus the dose curve of your category's leader: how its rate changes as more of the sources Claude uses most are blocked.</p>
+  <p><a href="/methodology">Read the methodology</a>, including what we can and cannot detect.</p>
+</section>
+
+<section class="card">
+  <h2>Pricing</h2>
+  <ul class="plain">
+    <li>Founder price: $499 per experiment (list $990)</li>
+    <li>Program: $1,490, with re-measurements at 30, 60 and 90 days</li>
+  </ul>
+  <p class="hint">We aren't taking payments yet. Join the waitlist and we'll contact you.</p>
+  <p><strong>We don't sell placements or content. We measure.</strong></p>
+</section>
+
+<section class="card" id="waitlist">
+  <h2>Join the waitlist</h2>
+  {% if error %}<p class="alert error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/waitlist">
+    <div class="field">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required value="{{ email }}">
+    </div>
+    <div class="field">
+      <label for="company">Company <span class="muted">(optional)</span></label>
+      <input id="company" name="company" type="text" autocomplete="organization" maxlength="120" value="{{ company }}">
+    </div>
+    <div class="hp" aria-hidden="true">
+      <label for="website">Leave this field empty</label>
+      <input id="website" name="website" type="text" tabindex="-1" autocomplete="off" value="">
+    </div>
+    <div class="field">
+      <label class="check"><input type="checkbox" name="consent" value="yes" required> <span>{{ consent_text }}</span></label>
+      <p class="hint">See the <a href="/privacy">privacy notice</a>.</p>
+    </div>
+    <button type="submit">Join the waitlist</button>
+  </form>
+</section>
+{% endblock %}

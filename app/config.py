@@ -8,7 +8,7 @@ DEFAULT_SECRET_KEY = "dev-only-change-me"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     product_name: str = "Untitled"
     environment: Literal["dev", "prod"] = "dev"
@@ -43,6 +43,8 @@ class Settings(BaseSettings):
                 raise ValueError("secret_key must be at least 32 characters and not the default in prod")
             if not self.admin_password:
                 raise ValueError("admin_password is required in prod")
+            if not self.contact_email.strip():
+                raise ValueError("contact_email is required in prod (the privacy notice names it as the contact)")
         return self
 
 

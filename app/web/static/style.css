@@ -164,3 +164,22 @@ th .verdict { margin-top: 6px; }
   .facts { grid-template-columns: 1fr; gap: 0; }
   .facts dd { margin-bottom: 10px; }
 }
+
+/* Sitio público */
+.hero { padding: 24px 0 8px; }
+.hero h1 { font-size: 2rem; margin-bottom: 12px; }
+.lead { font-size: 1.15rem; }
+ul.plain { list-style: none; padding: 0; margin: 0 0 12px; font-weight: 600; }
+ul.plain li + li { margin-top: 6px; }
+.prose h2:not(:first-child) { margin-top: 20px; }
+.prose ul { padding-left: 1.25rem; margin: 0 0 12px; }
+.card ul { padding-left: 1.25rem; }
+.card ul.plain { padding-left: 0; }
+/* El campo trampa: fuera de la pantalla, no oculto con display:none (algunos programas lo reconocen así). */
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+.site-footer { border-top: 1px solid var(--line); background: var(--card); padding: 16px 0; margin-top: 24px; }
+input[type="email"] {
+  display: block; width: 100%; font: inherit; color: inherit; background: #fff;
+  padding: 8px 10px; border: 1px solid #b8bfca; border-radius: 6px;
+}
+code { font-size: .9em; overflow-wrap: anywhere; }

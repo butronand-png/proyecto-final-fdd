@@ -1,0 +1,23 @@
+{% extends "public.html" %}
+{% block title %}Terms · {{ product_name }}{% endblock %}
+{% block content %}
+<h1>Terms</h1>
+<section class="card prose">
+  <h2>What the service measures</h2>
+  <p>{{ product_name }} runs experiments on Claude Haiku 5.5 through the API with web search. For each source you give us, it measures how Claude's recommendation rate for your brand changes when that source is blocked.</p>
+
+  <h2>Measurements, not guarantees</h2>
+  <p>Results are measurements. They are not guarantees, advice or predictions of what any AI assistant will say. Read how we measure on the <a href="/methodology">methodology</a> page.</p>
+
+  <h2>What we do not sell</h2>
+  <p>We don't sell placements or content, and we don't offer to change what any AI assistant says about you. We measure.</p>
+
+  <h2>Payments</h2>
+  <p>No payments are taken at this stage. The prices on the home page describe the planned offer, and joining the waitlist does not commit you to buy.</p>
+
+  <h2>Contact</h2>
+  <p>Questions about these terms: {% include "_contact.html" %}.</p>
+</section>
+{% include "_disclaimers.html" %}
+<!-- revisar con abogado -->
+{% endblock %}
