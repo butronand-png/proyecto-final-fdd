@@ -1,5 +1,5 @@
 [project]
-name = "claude-source-lab"
+name = "proyecto-final-fdd"
 version = "0.1.0"
 description = "Measures which web sources move Claude's brand recommendations."
 requires-python = ">=3.12"

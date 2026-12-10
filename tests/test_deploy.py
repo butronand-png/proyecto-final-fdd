@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import time
+import tomllib
 from datetime import date
 from pathlib import Path
 
@@ -348,6 +349,16 @@ async def test_the_purge_statement_deletes_only_consents_older_than_twelve_month
         assert (await conn.execute(statement)).rowcount == 1
         rows = await (await conn.execute("SELECT email FROM waitlist")).fetchall()
     assert rows == [("recent@example.com",)]
+
+
+# --- pyproject.toml y uv.lock ---
+
+def test_the_package_is_named_after_the_repository_and_uv_lock_matches():
+    """Ledger 86: el repositorio es público y el nombre del paquete no lleva marcas de terceros; es el del repositorio.
+    La imagen instala con `uv sync --frozen`, así que uv.lock dice el mismo nombre."""
+    assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"] == "proyecto-final-fdd"
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert [p["name"] for p in lock["package"] if p.get("source") == {"virtual": "."}] == ["proyecto-final-fdd"]
 
 
 # --- .env.example ---
