@@ -324,6 +324,35 @@ def test_leader_brand_tie_and_none():
     assert leader_brand([], AL) is None
 
 
+def co_leader_runs() -> list[dict]:
+    """HubSpot y Pipedrive en las 60 corridas de B0 (escritos "HubSpot" y "Pipedrive"); monday en 30. Un brazo de
+    g2.com con hubspot en 20 de 30."""
+    rs = [run("B0", "baseline", i, ["hubspot", "pipedrive"] + ["monday"] * (i < 30), ["g2.com"], dose=0)
+          for i in range(60)]
+    with_raws(with_raws(rs, "hubspot", ["HubSpot"] * 60), "pipedrive", ["Pipedrive"] * 60)
+    return rs + [run("SRC:g2.com", "source", i, ["hubspot"] * (i < 20), target="g2.com", blocked=["g2.com"])
+                 for i in range(30)]
+
+
+def _co_leaders(exp: dict) -> dict:
+    return build_report(exp, co_leader_runs(), aliases=AliasMap.for_experiment(exp["brand"], [], exp["competitors"]))
+
+
+def test_a_tie_for_the_leader_is_recorded_and_its_brands_are_rows_in_study_mode():
+    # S3 (R89): el líder sigue siendo el primero por orden alfabético (R28), y el reporte guarda con quién empata. En
+    # modo estudio, la marca empatada sale como fila, sin el papel de líder.
+    assert leader_brand([x for x in co_leader_runs() if x["code"] == "B0"], AL) == "hubspot"
+    study = _co_leaders({**EXP, "brand": "hubspot", "sources": [], "competitors": []})
+    assert (study["brand"], study["leader_ties"]) == ("hubspot", ["pipedrive"])
+    assert [(b["brand"], b["display"], b["is_client"], b["is_leader"], b["b0"]["k"]) for b in study["brands"]] == [
+        ("hubspot", "HubSpot", True, True, 60), ("pipedrive", "Pipedrive", False, False, 60)]
+    # Con fuentes escritas (cliente) el empate también se guarda, pero la tabla no suma marcas que nadie escribió.
+    client = _co_leaders({**EXP, "competitors": []})
+    assert client["leader_ties"] == ["pipedrive"]
+    assert [b["brand"] for b in client["brands"]] == ["hubspot", "monday"]
+    assert build_report(EXP, scenario(), aliases=AL)["leader_ties"] == []
+
+
 def test_alert_for_arm_with_fewer_than_half_ok_runs():
     rs = scenario()
     for i in range(4):   # 1 de 4: alerta

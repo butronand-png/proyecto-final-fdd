@@ -88,6 +88,8 @@ def report_view(exp: dict, report: dict) -> dict[str, Any]:
         "report": report,
         "brand": brand,
         "study": study,
+        "study_note": (f"Study mode: the analyzed brand is {brand}, the brand Claude recommended most in the baseline"
+                       f"{tied_with([names.get(b, b) for b in report['leader_ties']])}.") if study else None,
         "headline": headline(report, subject),
         "sources_hint": sources_hint(subject),
         "brands": [_brand_row(b, names, competitors, study) for b in report["brands"]],
@@ -148,12 +150,21 @@ def sources_hint(subject: str | None = None) -> str:
             f"minus {_whose(subject)} baseline rate, in percentage points, with a 95% interval.")
 
 
+def and_list(items: list[str]) -> str:
+    """Una lista en una frase: "A", "A and B", "A, B and C"."""
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def tied_with(names: list[str]) -> str:
+    """Las marcas que empatan con el líder (R89): " (tied with Pipedrive)"; "" si no empata ninguna."""
+    return f" (tied with {and_list(names)})" if names else ""
+
+
 def placebo_line(placebos: list[dict], subject: str | None = None) -> str | None:
     """El efecto de cada placebo en puntos, con su brazo: "+3 pts (PL:a.com), −2 pts (PL:b.org) and −5 pts (P16)"."""
     if not placebos:
         return None
-    items = [f"{pts(p['diff'])} ({p['arm']})" for p in placebos]
-    listed = items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+    listed = and_list([f"{pts(p['diff'])} ({p['arm']})" for p in placebos])
     return (f"Placebo arms (domains Claude did not retrieve for this question) changed {_whose(subject)} rate "
             f"by {listed}.")
 

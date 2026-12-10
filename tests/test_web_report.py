@@ -22,9 +22,9 @@ from app.pricing import Usage
 from app.queue import MemoryQueue
 from app.report import build_report
 from app.web.main import WEB_DIR, create_app
-from app.web.report import freq_vs_cause, is_study
+from app.web.report import freq_vs_cause, is_study, tied_with
 from app.web.security import MemoryHits
-from tests.test_report import DAY1, EXP, _study_ties, run, scenario, with_raws
+from tests.test_report import DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
 
 PW = "report page test password"
 NOTICES = (
@@ -440,6 +440,28 @@ async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     assert ("Of the sources that moved hubspot's rate detectably, g2.com had the largest effect; it was #1 by how "
             "often Claude retrieved it in the baseline.") in text
     assert 'class="verdict verdict-moves"' in page  # la clase sigue a la etiqueta guardada
+
+
+@pytest.mark.db
+async def test_study_mode_names_the_brands_tied_with_the_leader(store, tmp_path):
+    # S3 (R89): HubSpot y Pipedrive salen en las 60 corridas de B0. Se analiza HubSpot, la primera por orden
+    # alfabético (R28), y la página dice el empate en la frase del modo estudio y con una fila para Pipedrive.
+    _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []}, co_leader_runs())
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    text = _visible(page)
+    assert ("Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline (tied with "
+            "Pipedrive).") in text
+    rows = _rows(page)
+    leader, tied = "HubSpot Leader 100% [94%, 100%] no data", "Pipedrive 100% [94%, 100%] no data"
+    assert leader in rows and tied in rows and rows.index(leader) < rows.index(tied)
+    assert "HubSpot's recommendation rate fell from 100% to 67% when g2.com was blocked." in text
+
+
+def test_tied_with_lists_the_brands():
+    assert tied_with([]) == ""
+    assert tied_with(["Pipedrive"]) == " (tied with Pipedrive)"
+    assert tied_with(["Pipedrive", "Zoho"]) == " (tied with Pipedrive and Zoho)"
+    assert tied_with(["Pipedrive", "Salesforce", "Zoho"]) == " (tied with Pipedrive, Salesforce and Zoho)"
 
 
 @pytest.mark.db

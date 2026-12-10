@@ -51,10 +51,10 @@ def _detectable(rows: list[dict]) -> int:
     return sum(1 for r in rows if r["top_by_effect_label"] == LABEL_MOVES)
 
 
-def _brand_display(report: dict) -> str:
-    """El nombre a mostrar de la marca analizada (R65): el `display` de su fila, o la marca del reporte si falta."""
-    row = next((b for b in report["brands"] if b["brand"] == report["brand"]), None)
-    return (row or {}).get("display") or report["brand"]
+def _brand_display(report: dict, brand: str) -> str:
+    """El nombre a mostrar de una marca del reporte (R65): el `display` de su fila, o la marca si falta."""
+    row = next((b for b in report["brands"] if b["brand"] == brand), None)
+    return (row or {}).get("display") or brand
 
 
 def _row(report: dict) -> dict:
@@ -63,7 +63,8 @@ def _row(report: dict) -> dict:
     return {
         "query": report["query"],
         "brand": report["brand"],
-        "brand_display": _brand_display(report),
+        "brand_display": _brand_display(report, report["brand"]),
+        "leader_ties": [_brand_display(report, b) for b in report["leader_ties"]],  # R89
         "n_b0": report["n_b0"],
         "most_retrieved": [s["source"] for s in most],
         "most_retrieved_runs": most[0]["b0_runs"] if most else None,

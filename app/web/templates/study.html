@@ -14,7 +14,7 @@
 </section>
 {% else %}
 <p class="report-meta">Claude Haiku 5.5 via API · {{ n_queries }} question{{ "" if n_queries == 1 else "s" }} · {{ dates }}</p>
-<p>Claude answered each question many times with web search. The analyzed brand is the one Claude recommended most in those baseline runs, the leader. Then the 5 domains Claude retrieved in the most baseline runs were blocked one at a time, and the leader's recommendation rate was compared with the baseline. Domains retrieved in the same number of runs were taken in alphabetical order, so a domain that was not tested may have been retrieved as often as one that was.</p>
+<p>Claude answered each question many times with web search. The analyzed brand is the one Claude recommended most in those baseline runs, the leader; if several brands tie, the first name alphabetically is analyzed and the table names the others. Then the 5 domains Claude retrieved in the most baseline runs were blocked one at a time, and the leader's recommendation rate was compared with the baseline. Domains retrieved in the same number of runs were taken in alphabetical order, so a domain that was not tested may have been retrieved as often as one that was.</p>
 
 <section class="card headline-card">
   {% for sentence in summary %}
@@ -32,7 +32,7 @@
       <tbody>
         {% for row in rows %}
         <tr>
-          <th scope="row"><a href="/r/{{ row.public_token }}">{{ row.query }}</a> <span class="sub">Leader: {{ row.brand_display }}</span>
+          <th scope="row"><a href="/r/{{ row.public_token }}">{{ row.query }}</a> <span class="sub">Leader: {{ row.leader }}</span>
             <span class="sub">Most retrieved: {% if row.most_retrieved %}{{ domains(row.most_retrieved) }}, {% if row.most_retrieved|length > 1 %}each {% endif %}in {{ row.most_retrieved_runs }} of {{ row.n_b0 }} baseline runs{% else %}no data{% endif %}</span>
             <span class="sub">Spearman: {{ row.spearman|rho }}</span></th>
           <td>{% if row.top_by_effect %}{{ domain(row.top_by_effect) }} <span class="sub">{{ row.top_by_effect_retrieval }}</span>

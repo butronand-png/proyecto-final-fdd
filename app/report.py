@@ -89,15 +89,28 @@ def _leak_rate(arm_runs: list[dict]) -> float:
     return sum(1 for r in ok if _leaked(r)) / len(ok)
 
 
-def leader_brand(b0_ok_runs: list[dict], aliases: AliasMap) -> str | None:
-    """Marca canónica con la mayor tasa de recomendación en B0 (empates por nombre); None si ninguna."""
+def _brand_counts(b0_ok_runs: list[dict], aliases: AliasMap) -> dict[str, int]:
+    """En cuántas corridas ok de B0 se recomienda cada marca canónica."""
     counts: dict[str, int] = {}
     for r in b0_ok_runs:
         for b in _recommended(r, aliases):
             counts[b] = counts.get(b, 0) + 1
+    return counts
+
+
+def leader_brand(b0_ok_runs: list[dict], aliases: AliasMap) -> str | None:
+    """Marca canónica con la mayor tasa de recomendación en B0 (empates por nombre); None si ninguna."""
+    counts = _brand_counts(b0_ok_runs, aliases)
     if not counts:
         return None
     return min(counts, key=lambda b: (-counts[b], b))
+
+
+def _leader_ties(b0_ok_runs: list[dict], leader: str | None, aliases: AliasMap) -> list[str]:
+    """Las otras marcas recomendadas en tantas corridas ok de B0 como el líder, por nombre (R89): el empate se dice,
+    aunque el líder siga siendo la primera por orden alfabético (R28)."""
+    counts = _brand_counts(b0_ok_runs, aliases)
+    return sorted(b for b, c in counts.items() if leader is not None and b != leader and c == counts[leader])
 
 
 def _display_names(b0_ok: list[dict], aliases: AliasMap) -> dict[str, str]:
@@ -114,12 +127,14 @@ def _display_names(b0_ok: list[dict], aliases: AliasMap) -> dict[str, str]:
     return {brand: min(counts, key=lambda form: (-counts[form], form)) for brand, counts in forms.items()}
 
 
-def _brands(competitors: list[str], target: str, leader: str | None, b0_ok: list[dict], sb_ok: list[dict],
-            aliases: AliasMap) -> list[dict]:
+def _brands(competitors: list[str], target: str, leader: str | None, co_leaders: list[str], b0_ok: list[dict],
+            sb_ok: list[dict], aliases: AliasMap) -> list[dict]:
+    """La marca analizada, los competidores escritos, el líder de B0 y las marcas de `co_leaders` (las que empatan con
+    el líder, en modo estudio), por tasa en B0."""
     names = [target, *(aliases.canonical(c.split("|")[0].strip()) for c in competitors)]
     if leader:
         names.append(leader)
-    names = [n for n in dict.fromkeys(names) if n]
+    names = [n for n in dict.fromkeys([*names, *co_leaders]) if n]
     display = _display_names(b0_ok, aliases)
     rows = [{"brand": n, "display": display.get(n, n), "is_client": n == target, "is_leader": n == leader,
              "b0": _rate(*_count(b0_ok, n, aliases)), "sb": _rate(*_count(sb_ok, n, aliases))} for n in names]
@@ -259,14 +274,18 @@ def build_report(exp: dict, runs: list[dict], *, aliases: AliasMap) -> dict:
     b0_ok = _ok(arms.get("B0", []))
     sb_ok = _ok(arms.get("SB", []))
     leader = leader_brand(b0_ok, aliases)
+    ties = _leader_ties(b0_ok, leader, aliases)
     target = aliases.canonical(exp["brand"]) if exp.get("brand") else (leader or "")
+    mode = "client" if exp.get("sources") else "study"
     sources = _sources(arms, b0_ok, target, aliases)
-    brands = _brands(exp.get("competitors") or [], target, leader, b0_ok, sb_ok, aliases)
+    # En modo estudio, con el líder como marca analizada, la tabla muestra también las marcas que empatan con él (R89).
+    co_leaders = ties if mode == "study" and target == leader else []
+    brands = _brands(exp.get("competitors") or [], target, leader, co_leaders, b0_ok, sb_ok, aliases)
     k0, _ = _count(b0_ok, target, aliases)
     return {
         "query": exp["query"],
         "brand": target,
-        "mode": "client" if exp.get("sources") else "study",
+        "mode": mode,
         "model": exp["model"],
         "tool_version": exp["tool_version"],
         "date": exp["created_at"].date().isoformat(),
@@ -274,6 +293,7 @@ def build_report(exp: dict, runs: list[dict], *, aliases: AliasMap) -> dict:
         "notes": exp.get("notes") or [],
         "n_b0": len(b0_ok),
         "brand_absent": k0 == 0,
+        "leader_ties": ties,
         "brands": brands,
         "sources": sources,
         "placebos": _placebos(arms, b0_ok, target, aliases),

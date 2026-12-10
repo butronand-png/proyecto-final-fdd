@@ -34,7 +34,7 @@ from app.web.security import MemoryHits
 from app.web.report import freq_vs_cause, headline
 from app.web.study import detectable_sentence, histogram, summary_sentences
 from tests.conftest import TEST_DSN
-from tests.test_report import AL, DAY1, EXP, _study_ties, run, scenario, with_raws
+from tests.test_report import AL, DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
 from tests.test_web_report import NOTICES, _contrast, _recommend, _rows, _visible
 
 QUERIES = [
@@ -134,7 +134,7 @@ def _report(sources: list[dict], *, placebos: tuple = (), brand: str = "hubspot"
             spearman: float | None = None) -> dict:
     """Un reporte con solo lo que lee la agregación."""
     return {"query": "best crm?", "brand": brand, "brands": [{"brand": brand}] if brands is None else brands,
-            "n_b0": 60, "sources": sources, "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
+            "leader_ties": [], "n_b0": 60, "sources": sources, "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
             "freq_vs_causal": {"spearman": spearman}}
 
 
@@ -368,6 +368,15 @@ def test_a_row_names_its_brand_as_claude_wrote_it():
     assert (row["brand"], row["brand_display"]) == ("hubspot", "HubSpot")
 
 
+def test_a_row_names_the_brands_tied_with_the_leader():
+    # S3 (R89): HubSpot y Pipedrive empatan en B0; la fila analiza HubSpot y nombra a Pipedrive como Claude lo
+    # escribió. Un reporte sin empate deja la lista vacía.
+    report = build_report(STUDY_EXP, co_leader_runs(), aliases=AliasMap.for_experiment("hubspot", [], []))
+    row = aggregate_study([report])["rows"][0]
+    assert (row["brand"], row["brand_display"], row["leader_ties"]) == ("hubspot", "HubSpot", ["Pipedrive"])
+    assert aggregate_study([_study_report(SAME)])["rows"][0]["leader_ties"] == []
+
+
 def test_brand_display_falls_back_to_the_report_brand():
     saved_without = _report([], brands=[{"brand": "hubspot"}])  # reporte viejo o importado
     empty = _report([], brands=[{"brand": "hubspot", "display": ""}])
@@ -584,6 +593,20 @@ async def test_the_summary_counts_the_questions_and_the_rows_go_newest_first(sto
     assert [b["tick"] for b in data["bins"]] == BINS_TO_ZERO
     assert [s["counts"] for s in data["series"]] == [[2, 0, 0, 0, 0, 0, 0, 4, 6], [0, 0, 0, 0, 0, 0, 0, 0, 6]]
     assert "Total 12 6" in _rows(page)
+
+
+@pytest.mark.db
+async def test_the_leader_cell_names_the_brands_it_tied_with(store, tmp_path):
+    report = build_report({**STUDY_EXP, "query": QUERIES[0]}, co_leader_runs(),
+                          aliases=AliasMap.for_experiment("hubspot", [], []))
+    await _experiment(store, report, public=True)
+    page = (await _get(store, tmp_path)).text
+    rows = [row for row in _rows(page) if " Leader: " in row]
+    assert rows == [f"{QUERIES[0]} Leader: HubSpot (tied with Pipedrive) Most retrieved: g2.com, in 60 of 60 baseline "
+                    "runs Spearman: no data g2.com Retrieved in baseline: #1, in 60 of 60 runs Moves the leader's rate "
+                    "−33 pts"]
+    assert ("The analyzed brand is the one Claude recommended most in those baseline runs, the leader; if several "
+            "brands tie, the first name alphabetically is analyzed and the table names the others.") in _visible(page)
 
 
 @pytest.mark.db

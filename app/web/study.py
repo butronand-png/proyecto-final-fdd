@@ -16,7 +16,7 @@ from fastapi.responses import Response
 from app.study import aggregate_study
 from app.web.common import render, store_of
 from app.web.formatting import signed, whole_points
-from app.web.report import LABEL_CLASSES, is_study, retrieval_note
+from app.web.report import LABEL_CLASSES, is_study, retrieval_note, tied_with
 
 study_router = APIRouter()
 
@@ -45,7 +45,8 @@ def study_view(experiments: list[dict]) -> dict[str, Any]:
     study = aggregate_study([e["report"] for e in experiments])
     dates = sorted(e["report"]["date"] for e in experiments)
     return {
-        "rows": [{**row, "public_token": e["public_token"], "top_by_effect_retrieval": retrieval_note(
+        "rows": [{**row, "public_token": e["public_token"], "leader": row["brand_display"] + tied_with(
+                     row["leader_ties"]), "top_by_effect_retrieval": retrieval_note(
                      row["top_by_effect_freq_rank"], row["top_by_effect_freq_tied"], row["top_by_effect_b0_runs"],
                      row["n_b0"])}
                  for row, e in zip(study["rows"], experiments, strict=True)],
