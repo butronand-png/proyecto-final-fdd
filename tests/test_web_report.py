@@ -38,8 +38,11 @@ NOTICES = (
 FORBIDDEN = ("quitafuentes", "jen" + "ga")
 HEADLINE = "Your recommendation rate fell from 83% to 13% when g2.com was blocked."
 NONE_MOVED = "None of your sources moved your recommendation rate detectably at this sample size."
-PLACEBO_LINE = ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
-                "+1 pt (PL:placebo-a.com) and −3 pts (P16).")
+# S7: los placebos se miden (con su intervalo y sin etiqueta), no "cambian" la tasa.
+PLACEBO_INTRO = ("Placebo arms block domains Claude did not retrieve for this question, so they show ordinary "
+                 "run-to-run variation.")
+PLACEBO_LINE = (f"{PLACEBO_INTRO} Your rate in them differed from the baseline by +1 pt [−18, +18] pts "
+                "(PL:placebo-a.com) and −3 pts [−22, +15] pts (P16).")
 ROUNDING = ("Rates and effects are rounded separately, so an effect can differ by 1 point from the gap between the "
             "rates shown.")
 SPEARMAN = ("Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a Spearman "
@@ -310,8 +313,8 @@ async def test_one_placebo_and_no_source_arms(store, tmp_path):
     _, token = await _done(store, runs=runs)
     text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
     assert "No source arms were run for this question." in text and ROUNDING not in text
-    assert ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
-            "+1 pt (PL:placebo-a.com).") in text
+    assert (f"{PLACEBO_INTRO} Your rate in them differed from the baseline by +1 pt [−18, +18] pts "
+            "(PL:placebo-a.com).") in text
     assert NONE_MOVED in text
     assert f"No source moved your rate detectably at this sample size. {NOTHING_TO_COMPARE}" in text
 
@@ -324,8 +327,8 @@ async def test_a_placebo_without_ok_runs_shows_no_data(store, tmp_path):
             x.update(status="error", results=None, brands=None)
     _, token = await _done(store, runs=runs)
     text = _text((await _get(store, tmp_path, f"/r/{token}")).text)
-    assert ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
-            "+1 pt (PL:placebo-a.com) and no data (P16).") in text
+    assert (f"{PLACEBO_INTRO} Your rate in them differed from the baseline by +1 pt [−18, +18] pts "
+            "(PL:placebo-a.com) and no data (P16).") in text
 
 
 def test_frequency_sentence_branches_name_the_brand_in_study_mode():
@@ -439,8 +442,8 @@ async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
             "adjusted for testing several sources: “Moves the leader's rate” needs q below 0.10.") in text
     assert ("g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate q < 0.001 0% −95 pts "
             "[−99, −79] pts") in _rows(page)
-    assert ("Placebo arms (domains Claude did not retrieve for this question) changed hubspot's rate by "
-            "−95 pts (PL:placebo-a.com) and −95 pts (P16).") in text
+    assert (f"{PLACEBO_INTRO} hubspot's rate in them differed from the baseline by −95 pts [−99, −79] pts "
+            "(PL:placebo-a.com) and −95 pts [−99, −79] pts (P16).") in text
     assert ("Of the sources that moved hubspot's rate detectably, g2.com had the largest effect; it was #1 by how "
             "often Claude retrieved it in the baseline.") in text
     assert 'class="verdict verdict-moves"' in page  # la clase sigue a la etiqueta guardada
@@ -480,8 +483,8 @@ async def test_study_mode_uses_a_typed_competitor_name_and_never_says_your(store
     assert "Study mode: the analyzed brand is HubSpot, the brand Claude recommended most in the baseline." in text
     assert "None of the tested sources moved HubSpot's recommendation rate detectably at this sample size." in text
     assert "HubSpot Leader 95% [83%, 99%] 90% [70%, 97%]" in _rows(page)
-    assert ("Placebo arms (domains Claude did not retrieve for this question) changed HubSpot's rate by "
-            "+2 pts (PL:placebo-a.com) and −2 pts (P16).") in text
+    assert (f"{PLACEBO_INTRO} HubSpot's rate in them differed from the baseline by +2 pts [−12, +13] pts "
+            "(PL:placebo-a.com) and −2 pts [−17, +11] pts (P16).") in text
     assert ("No source moved HubSpot's rate detectably at this sample size. " + SPEARMAN.format("−0.50")) in text
     assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("HubSpot (leader)", "leader")]
     assert "HubSpot (leader): trend" in text
@@ -508,7 +511,7 @@ async def test_a_typed_brand_without_sources_is_the_client_not_a_study(store, tm
     assert f"{brand} (you): trend" in text and "HubSpot (leader): trend" in text
     # Las demás frases siguen diciendo "your".
     assert headline in text and NONE_MOVED not in text
-    assert "Placebo arms (domains Claude did not retrieve for this question) changed your rate by" in text
+    assert f"{PLACEBO_INTRO} Your rate in them differed from the baseline by" in text
 
 
 @pytest.mark.db

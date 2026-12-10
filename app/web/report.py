@@ -15,7 +15,7 @@ from fastapi.responses import Response
 from app.extract import AliasMap
 from app.report import LABEL_MOVES, LABEL_POSSIBLE, pct
 from app.web.common import render, runs_csv_response, store_of
-from app.web.formatting import pts, rho, verdict
+from app.web.formatting import pts, pts_interval, rho, verdict
 
 report_router = APIRouter(prefix="/r")
 
@@ -164,12 +164,15 @@ def tied_with(names: list[str]) -> str:
 
 
 def placebo_line(placebos: list[dict], subject: str | None = None) -> str | None:
-    """El efecto de cada placebo en puntos, con su brazo: "+3 pts (PL:a.com), −2 pts (PL:b.org) and −5 pts (P16)"."""
+    """La diferencia de cada placebo con B0, con su intervalo del 95 % y su brazo, sin etiqueta (S7): "+1 pt
+    [−18, +18] pts (PL:a.com) and no data (P16)". Se dice como medición, no como causa: un placebo no debería mover
+    nada, así que su diferencia es la variación normal entre corridas."""
     if not placebos:
         return None
-    listed = and_list([f"{pts(p['diff'])} ({p['arm']})" for p in placebos])
-    return (f"Placebo arms (domains Claude did not retrieve for this question) changed {_whose(subject)} rate "
-            f"by {listed}.")
+    listed = and_list([f"{pts(p['diff'])} {pts_interval(p['diff_lo'], p['diff_hi'])} ({p['arm']})"
+                       if p["diff"] is not None else f"no data ({p['arm']})" for p in placebos])
+    return ("Placebo arms block domains Claude did not retrieve for this question, so they show ordinary run-to-run "
+            f"variation. {_whose(subject, start=True)} rate in them differed from the baseline by {listed}.")
 
 
 def retrieval_note(rank: int | None, tied: bool, runs: int, n_b0: int) -> str:
