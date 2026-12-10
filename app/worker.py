@@ -44,10 +44,11 @@ async def experiment_job(ctx: dict, exp_id: int) -> str:
         exp = await store.get_experiment(exp_id)
         if exp is None:
             return "missing"
-        # Un experimento que quedó en curso con otro motor (p. ej. una prueba en replay) no se reanuda aquí:
-        # un worker en vivo lo correría, y lo pagaría, con las llamadas de otro modo.
+        # Un experimento sin terminar creado con otro motor (p. ej. una prueba en replay) no se reanuda aquí:
+        # un worker en vivo lo correría, y lo pagaría, con las llamadas de otro modo. run_experiment reanuda
+        # todo estado distinto de done (paused_budget y error incluidos), así que la guarda los cubre todos.
         worker_mode = ctx["settings"].engine_mode
-        if exp["status"] in ("queued", "running") and exp["engine_mode"] != worker_mode:
+        if exp["status"] != "done" and exp["engine_mode"] != worker_mode:
             await store.set_status(
                 exp_id, "error",
                 error=(f"Engine mode mismatch: the experiment was created in {exp['engine_mode']} mode "

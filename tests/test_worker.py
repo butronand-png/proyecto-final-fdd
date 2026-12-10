@@ -43,7 +43,8 @@ async def test_job_missing_experiment(calls):
     assert calls == [] and store.statuses == []
 
 
-@pytest.mark.parametrize("status", ["queued", "running"])
+# run_experiment reanuda todo estado distinto de done (paused_budget y error incluidos): la guarda los cubre todos.
+@pytest.mark.parametrize("status", ["queued", "running", "paused_budget", "error"])
 async def test_job_refuses_a_mode_mismatch(calls, status):
     store = LockStore(True, exp={"id": 7, "status": status, "engine_mode": "replay"})
     assert await w.experiment_job(_ctx(store, mode="live"), 7) == "mode_mismatch"
