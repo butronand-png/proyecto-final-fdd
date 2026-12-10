@@ -52,7 +52,7 @@ async def test_extract_keeps_raw_and_renumbers_rank():
     use = B(type="tool_use", input={"brands": [
         {"brand": "Zoho CRM (free plan)", "label": "recommended", "rank": 7}]})
     client = fake_client([fake_message([use], "tool_use")])
-    labels, _ = await ClaudeExtractor(client, model="m").extract("q", "text")
+    labels, _ = await ClaudeExtractor(client, model="claude-haiku-5-5").extract("q", "text")
     assert labels == [BrandLabel(brand="zoho", raw="Zoho CRM (free plan)", label="recommended", rank=1)]
     assert labels[0].to_json() == {"brand": "zoho", "raw": "Zoho CRM (free plan)",
                                    "label": "recommended", "rank": 1}
@@ -72,7 +72,7 @@ async def test_extract_request_has_prompt_and_limits():
 
 
 async def test_empty_text_costs_nothing():
-    assert await ClaudeExtractor(fake_client([]), model="m").extract("q", "   ") == ([], 0.0)
+    assert await ClaudeExtractor(fake_client([]), model="claude-haiku-5-5").extract("q", "   ") == ([], 0.0)
 
 
 @pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
@@ -80,13 +80,13 @@ async def test_extract_raises_on_truncated_or_refused(stop):
     use = B(type="tool_use", input={"brands": [{"brand": "A", "label": "recommended", "rank": 1}]})
     client = fake_client([fake_message([use], stop)])
     with pytest.raises(RuntimeError, match=stop):
-        await ClaudeExtractor(client, model="m").extract("q", "text")
+        await ClaudeExtractor(client, model="claude-haiku-5-5").extract("q", "text")
 
 
 async def test_extract_raises_without_tool_use_block():
     client = fake_client([fake_message([B(type="text", text="hi")], "end_turn")])
     with pytest.raises(RuntimeError, match="record_brands"):
-        await ClaudeExtractor(client, model="m").extract("q", "text")
+        await ClaudeExtractor(client, model="claude-haiku-5-5").extract("q", "text")
 
 
 @pytest.mark.parametrize("payload", [
@@ -99,7 +99,7 @@ async def test_extract_raises_without_tool_use_block():
 ])
 async def test_extract_malformed_payload_never_raises(payload):
     client = fake_client([fake_message([B(type="tool_use", input=payload)], "tool_use")])
-    labels, cost = await ClaudeExtractor(client, model="m").extract("q", "text")
+    labels, cost = await ClaudeExtractor(client, model="claude-haiku-5-5").extract("q", "text")
     assert labels == [] and cost > 0
 
 
@@ -111,7 +111,7 @@ async def test_extract_bad_rank_goes_last_and_bad_label_is_not_recommended():
         {"brand": "Second", "label": None, "rank": 2},
         {"brand": "First", "rank": 1}]})
     client = fake_client([fake_message([use], "tool_use")])
-    labels, _ = await ClaudeExtractor(client, model="m").extract("q", "text")
+    labels, _ = await ClaudeExtractor(client, model="claude-haiku-5-5").extract("q", "text")
     assert [(l.brand, l.label) for l in labels] == [
         ("first", "not_recommended"), ("second", "not_recommended"), ("norank", "recommended"),
         ("strrank", "recommended"), ("floatrank", "recommended")]
@@ -142,4 +142,13 @@ def test_make_extractor_live_requires_key(key):
 
 def test_make_extractor_live_builds_claude_extractor():
     ex = make_extractor(Settings(engine_mode="live", anthropic_api_key="sk-test", _env_file=None))
-    assert isinstance(ex, ClaudeExtractor)
+    assert isinstance(ex, ClaudeExtractor) and ex.model == "claude-haiku-5-5"
+
+
+def test_live_mode_refuses_an_extract_model_without_prices():
+    s = Settings(engine_mode="live", anthropic_api_key="sk-test", extract_model="claude-opus-5-5", _env_file=None)
+    with pytest.raises(ValueError, match="No prices for the model 'claude-opus-5-5' in app/pricing.py"):
+        make_extractor(s)
+    with pytest.raises(ValueError, match="No prices for the model 'claude-opus-5-5'"):
+        ClaudeExtractor(fake_client([]), model="claude-opus-5-5")  # también scripts.eval_extraction, que lo construye
+    assert isinstance(make_extractor(s.model_copy(update={"engine_mode": "replay"})), NullExtractor)

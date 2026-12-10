@@ -1,13 +1,29 @@
 import pytest
 
-from app.pricing import (COST_RUN_NO_SEARCH, COST_RUN_SEARCH, Usage, estimate_experiment_cost,
-                         estimate_experiment_runs, usage_cost, usage_from_sdk)
+from app.pricing import (COST_RUN_NO_SEARCH, COST_RUN_SEARCH, PRICES, Usage, estimate_experiment_cost,
+                         estimate_experiment_runs, model_prices, usage_cost, usage_from_sdk)
 from tests.fakes import B
 
 
 def test_usage_cost_short_and_long_prompt():
-    assert usage_cost(Usage(23_213, 900, 1)) == pytest.approx(0.0127713)
-    assert usage_cost(Usage(120_000, 1_000, 2)) == pytest.approx(0.0825)
+    assert usage_cost(Usage(23_213, 900, 1), "claude-haiku-5-5") == pytest.approx(0.0127713)
+    assert usage_cost(Usage(120_000, 1_000, 2), "claude-haiku-5-5") == pytest.approx(0.0825)
+
+
+def test_prices_are_keyed_by_model_and_only_haiku_5_5_has_them():
+    # Los del plan, sin cambios: 0.10 / 0.50 USD por millón, y 0.50 / 2.50 si la petición pasa de 100k de entrada.
+    assert set(PRICES) == {"claude-haiku-5-5"}
+    haiku = model_prices("claude-haiku-5-5")
+    assert (haiku.input, haiku.output, haiku.input_long, haiku.output_long) == pytest.approx(
+        (0.10e-6, 0.50e-6, 0.50e-6, 2.50e-6))
+
+
+@pytest.mark.parametrize("call", [lambda: model_prices("claude-opus-5-5"),
+                                  lambda: usage_cost(Usage(1_000, 100, 1), "claude-opus-5-5")])
+def test_a_model_without_prices_has_no_cost(call):
+    # Con otro modelo, los topes contarían el costo de Haiku: 5 a 10 veces menos de lo que cobra la API (M2).
+    with pytest.raises(ValueError, match="No prices for the model 'claude-opus-5-5' in app/pricing.py"):
+        call()
 
 
 def test_estimate_experiment_cost():

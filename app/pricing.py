@@ -1,19 +1,40 @@
-"""Modelo de costos de Claude Haiku 5.5 con búsqueda web. Funciones puras."""
+"""Modelo de costos de Claude con búsqueda web, por modelo. Funciones puras."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-PRICE_IN = 0.10 / 1e6
-PRICE_OUT = 0.50 / 1e6
-PRICE_IN_LONG = 0.50 / 1e6
-PRICE_OUT_LONG = 2.50 / 1e6
+
+@dataclass(frozen=True)
+class ModelPrices:
+    """USD por token. Los `*_long` cobran toda la petición si pasa de LONG_PROMPT tokens de entrada."""
+
+    input: float
+    output: float
+    input_long: float
+    output_long: float
+
+
+# Los topes de gasto cuentan con estos precios, así que solo un modelo de la tabla corre en vivo: ClaudeEngine y
+# ClaudeExtractor no se construyen con otro (M2).
+PRICES = {
+    "claude-haiku-5-5": ModelPrices(input=0.10 / 1e6, output=0.50 / 1e6, input_long=0.50 / 1e6, output_long=2.50 / 1e6),
+}
 LONG_PROMPT = 100_000  # tokens de entrada por petición
 PRICE_SEARCH = 10 / 1000
 
-# Costo medio estimado por corrida (incluye ~1 búsqueda con resultados en el contexto).
+# Costo medio estimado por corrida con Haiku 5.5 (incluye ~1 búsqueda con resultados en el contexto).
 # Las dos YA incluyen la extracción de marcas: no se les suma el costo de extraer otra vez.
 COST_RUN_SEARCH = 0.0165
 COST_RUN_NO_SEARCH = 0.0006
+
+
+def model_prices(model: str) -> ModelPrices:
+    """Los precios de `model`. ValueError si la tabla no los tiene: los topes contarían un costo equivocado."""
+    prices = PRICES.get(model)
+    if prices is None:
+        raise ValueError(f"No prices for the model {model!r} in app/pricing.py, so it can't run in live mode: the "
+                         "spending caps would count the wrong cost. Add its prices to PRICES first.")
+    return prices
 
 
 @dataclass(frozen=True)
@@ -46,10 +67,11 @@ def usage_from_sdk(u) -> Usage:
     )
 
 
-def usage_cost(u: Usage) -> float:
-    """Costo en USD de UNA petición. Si pasa de 100k tokens de entrada, todo va a tarifa alta."""
+def usage_cost(u: Usage, model: str) -> float:
+    """Costo en USD de UNA petición a `model`. Si pasa de 100k tokens de entrada, todo va a tarifa alta."""
+    prices = model_prices(model)
     long = u.input_tokens > LONG_PROMPT
-    p_in, p_out = (PRICE_IN_LONG, PRICE_OUT_LONG) if long else (PRICE_IN, PRICE_OUT)
+    p_in, p_out = (prices.input_long, prices.output_long) if long else (prices.input, prices.output)
     return u.input_tokens * p_in + u.output_tokens * p_out + u.searches * PRICE_SEARCH
 
 

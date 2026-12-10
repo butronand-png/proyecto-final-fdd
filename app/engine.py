@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.domains import registrable_domain
-from app.pricing import Usage, usage_cost, usage_from_sdk
+from app.pricing import Usage, model_prices, usage_cost, usage_from_sdk
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +69,7 @@ class ClaudeEngine:
     charges = True  # cada corrida es una llamada pagada
 
     def __init__(self, client, *, model: str, tool_version: str, max_uses: int, max_tokens: int):
+        model_prices(model)  # ValueError antes de cualquier llamada si el modelo no tiene precios (M2)
         self.client = client
         self.model = model
         self.tool_version = tool_version
@@ -102,7 +103,7 @@ class ClaudeEngine:
                 blocks += list(msg.content)
                 u = usage_from_sdk(msg.usage)
                 usage += u
-                cost += usage_cost(u)  # por petición: la tarifa alta depende de cada una
+                cost += usage_cost(u, self.model)  # por petición: la tarifa alta depende de cada una
                 stop = msg.stop_reason
                 cid = getattr(getattr(msg, "container", None), "id", None)
                 if cid:

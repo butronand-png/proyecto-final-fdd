@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from app.pricing import usage_cost, usage_from_sdk
+from app.pricing import model_prices, usage_cost, usage_from_sdk
 
 LABELS = ("recommended", "conditional", "not_recommended")
 EXTRACT_MAX_TOKENS = 1000
@@ -151,6 +151,7 @@ def parse_brands(payload) -> list[BrandLabel]:
 
 class ClaudeExtractor:
     def __init__(self, client, *, model: str):
+        model_prices(model)  # ValueError antes de cualquier llamada si el modelo no tiene precios (M2)
         self.client = client
         self.model = model
 
@@ -167,7 +168,7 @@ class ClaudeExtractor:
         # Una lista parcial sesgaría las tasas: mejor fallar.
         if msg.stop_reason in ("max_tokens", "refusal"):
             raise RuntimeError(f"brand extraction ended with stop_reason={msg.stop_reason}")
-        cost = usage_cost(usage_from_sdk(msg.usage))
+        cost = usage_cost(usage_from_sdk(msg.usage), self.model)
         for block in msg.content:
             if getattr(block, "type", None) == "tool_use":
                 return parse_brands(block.input), cost

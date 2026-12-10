@@ -118,7 +118,20 @@ def test_make_engine_live_without_key_raises():
 
 def test_make_engine_live_with_key_builds_claude_engine():
     s = Settings(_env_file=None, engine_mode="live", anthropic_api_key="sk-test-not-real")
-    assert isinstance(make_engine(s), ClaudeEngine)
+    engine = make_engine(s)
+    assert isinstance(engine, ClaudeEngine) and engine.model == "claude-haiku-5-5"
+
+
+def test_live_mode_refuses_an_engine_model_without_prices():
+    # Los topes cuentan con los precios del modelo: sin ellos no se corre en vivo (M2). La repetición no paga nada.
+    s = Settings(_env_file=None, engine_mode="live", anthropic_api_key="sk-test-not-real", engine_model="claude-opus-5-5")
+    with pytest.raises(ValueError, match="No prices for the model 'claude-opus-5-5' in app/pricing.py"):
+        make_engine(s)
+    with pytest.raises(ValueError, match="No prices for the model 'claude-opus-5-5'"):
+        ClaudeEngine(fake_client([]), model="claude-opus-5-5", tool_version="web_search_20260318", max_uses=5,
+                     max_tokens=4096)
+    assert isinstance(make_engine(s.model_copy(update={"engine_mode": "replay", "replay_path": "nope.jsonl"})),
+                      ReplayEngine)
 
 
 async def test_make_engine_replay_with_missing_file_misses(tmp_path, caplog):
@@ -148,7 +161,7 @@ async def test_long_prompt_rate_applies_per_request_not_to_the_sum():
     assert r.usage == Usage(120_000, 2_000, 2)
     low_rate = 2 * (60_000 * 0.10e-6 + 1_000 * 0.50e-6 + 0.01)
     assert r.cost_usd == pytest.approx(low_rate)
-    assert r.cost_usd != pytest.approx(usage_cost(r.usage))  # tarifa alta sobre la suma: 0.0825
+    assert r.cost_usd != pytest.approx(usage_cost(r.usage, "claude-haiku-5-5"))  # tarifa alta sobre la suma: 0.085
 
 
 async def test_long_prompt_rate_applies_to_the_request_that_exceeds_100k():
