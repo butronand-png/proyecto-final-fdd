@@ -99,7 +99,7 @@ browser ──HTTPS──▶ Caddy ──▶ web (FastAPI) ──▶ Postgres 16
 
 ## Scripts
 
-On your machine, run the Python scripts with `uv run python -m scripts.NAME` after `uv sync`. They read `.env` and reach Postgres and Redis on localhost. On the VPS, run them inside the web container: `docker compose exec web python -m scripts.NAME`. Run the ones that write files into the repository (`seed_domain_pool --from-day1`, `export_replay`, `create_study --export`, `eval_extraction`, `labeling_kit`) on your machine, so the files land in your working copy.
+On your machine, run the Python scripts with `uv run python -m scripts.NAME` after `uv sync`. They read `.env` and reach Postgres and Redis on localhost. On the VPS, run them inside the web container: `docker compose exec web python -m scripts.NAME`. Run the ones that write files into the repository (`seed_domain_pool --from-day1`, `export_replay`, `create_study --export`, `probe_path_blocking`, `eval_extraction` and `labeling_kit`) on your machine, so the files land in your working copy. Inside the web container they would be lost the next time it is rebuilt, and the paid ones (`probe_path_blocking`, `eval_extraction`) would have to be paid for again. Commit the results.
 
 - `python -m scripts.seed_domain_pool [--file data/domain_pool.txt]` loads the plausible domains for placebo arms (361 from the day-1 pilot) into the database. With `--from-day1 spike-dia1/datos/corridas.jsonl` it rewrites the file from the pilot's runs instead, without touching the database.
 - `python -m scripts.launch --query Q [--brand B] [--aliases "a, b"] [--competitor C]... [--source S]... [--yes-spend]` creates and queues one experiment, with the same checks as the admin form, and prints its id and report link. With no brand and no sources it runs in study mode.
@@ -107,9 +107,9 @@ On your machine, run the Python scripts with `uv run python -m scripts.NAME` aft
 - `python -m scripts.import_reports FILE.json` imports finished experiments written by `create_study --export`. It checks all of them before inserting any and skips those whose report link already exists.
 - `python -m scripts.create_study` creates and queues the public CRM study: one study-mode experiment per question in `data/study/crm_queries.txt`. `--publish ID ...` lists done study experiments on `/study`; `--export ID ... --out FILE.json` writes them for `import_reports`. See "Running the CRM study" below.
 - `python -m scripts.probe_path_blocking [--yes-spend] [--n 10] [--entry HOST/PREFIX]` checks whether the search tool honors a blocked path (`host/path`), not only a domain, and writes the verdict and its evidence to `data/probes/path_blocking.json`. It costs 2 × n × 0.0165 USD.
-- `python -m scripts.eval_extraction [--yes-spend]` scores the brand extractor against Emiliano's hand labels (`data/labels/etiquetas_emiliano.csv`) and prints precision, recall and F1. The target is F1 ≥ 0.9.
+- `python -m scripts.eval_extraction [--yes-spend]` scores the brand extractor against Emiliano's hand labels (`data/labels/etiquetas_emiliano.csv`), prints precision, recall and F1, and writes the extractor's answers to `data/labels/predicciones.jsonl`. The target is F1 ≥ 0.9.
 - `python -m scripts.labeling_kit` writes the labeling sample, 200 answers from the day-1 pilot, to `data/labels/muestra.csv`, plus the empty template `data/labels/plantilla.csv`. It takes no options; even `--help` runs it.
-- `scripts/backup.sh` dumps the database to `/var/backups/app-YYYY-MM-DD.sql.gz` and deletes backups older than 7 days. It runs every night from cron on the VPS.
+- `scripts/backup.sh` deletes the backups older than 7 days, then dumps the database to `/var/backups/app-YYYY-MM-DD.sql.gz`. It runs every night from cron on the VPS.
 - `scripts/purge_waitlist.sh` deletes the waitlist entries whose consent is more than 12 months old and prints how many it deleted. It runs every night from cron on the VPS.
 
 ### Running the CRM study
@@ -176,31 +176,39 @@ Add both lines to root's crontab (`sudo crontab -e`), with the repository's real
 ```
 
 - The purge runs first, so the night's backup no longer holds the expired entries.
-- `backup.sh` writes the dump to a temporary file and renames it only when `pg_dump` and `gzip` both succeed: a failed dump leaves no file and keeps the old backups. Each backup is readable only by its owner, because it holds the waitlist's emails.
-- It deletes the backups older than 7 days, as the privacy notice promises. These backups live on the same server, so they protect against mistakes, not against losing the server. A copy kept anywhere else must also be deleted after 7 days.
+- `backup.sh` writes the dump to a temporary file and renames it only when `pg_dump` and `gzip` both succeed. A failed night leaves no backup, keeps the old ones and is recorded in `/var/log/app-backup.log`. Each backup is readable only by its owner, because it holds the waitlist's emails.
+- It deletes the backups older than 7 days, as the privacy notice promises, before it takes the dump, so the deletion also happens on a night when the dump fails. It also deletes leftover `.app-backup.*` temporary files older than a day: a dump killed with `kill -9` leaves one, and it holds emails. These backups live on the same server, so they protect against mistakes, not against losing the server. A copy kept anywhere else must also be deleted after 7 days.
 
 To restore a backup (this replaces everything in the database):
 
-```bash
-docker compose stop web worker
-docker compose exec -T db psql -U app app -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
-gunzip -c /var/backups/app-YYYY-MM-DD.sql.gz | docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -q
-docker compose start web worker
-```
+1. Restore with `web` and `worker` stopped, then start only `web`:
+
+   ```bash
+   docker compose stop web worker
+   docker compose exec -T db psql -U app app -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
+   gunzip -c /var/backups/app-YYYY-MM-DD.sql.gz | docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -q
+   docker compose start web
+   ```
+
+2. In `/admin`, cancel every queued, running or paused experiment that you don't want to run again. Cancel applies to those three states. When the worker starts, it resumes them, and it pays again for the runs made after the backup.
+3. Redo the privacy deletions and rectifications that you answered after the backup's date (see "Privacy requests (ARCO)" below). Your replies from `CONTACT_EMAIL` are the record. Without this, people who asked to be deleted are back on the list.
+4. Only then start the worker: `docker compose start worker`.
+
+The spending caps count only the runs that are in the database. Runs paid after the backup are gone from it, so they don't count toward that day's cap, and the real spend of that day can be above `MAX_DAILY_USD`.
 
 ### Security notes
 
 - Only Caddy publishes ports to the internet (80 and 443). The web app (8000), Postgres (5432) and Redis (6379) are published on 127.0.0.1 only. Keep it that way.
 - `FORWARDED_ALLOW_IPS: "*"` in the web service lets uvicorn take the visitor's address from the `X-Forwarded-For` header that Caddy sets, replacing any value the visitor sent. That keeps the rate limits per visitor. Never publish the web port beyond 127.0.0.1, set `trusted_proxies` in the `Caddyfile` or put a CDN in front without revisiting `FORWARDED_ALLOW_IPS` first.
 - Caddy adds `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `Content-Security-Policy` with only `frame-ancestors 'none'`, and `Referrer-Policy: no-referrer`. It refuses request bodies over 1 MB.
-- The web app writes no access log: the Dockerfile starts uvicorn with `--no-access-log`, so no visitor's IP address reaches the logs. Caddy's `handle_errors` block keeps its error log (a 502 while `web` restarts) free of the visitor's address and the URL too. Don't add a `command:` to the web service in `compose.yaml`; it would drop that flag.
+- The web app writes no access log: the Dockerfile starts uvicorn with `--no-access-log`, so the web app's logs hold no visitor's IP address. Caddy writes no access log either. Its `Caddyfile` filters its own log, which still records some failures, such as a visitor who closes the connection during a response: it deletes the request's address, port, headers and URL, and replaces any address and port in the error text. A `handle_errors` block keeps a 502 while `web` restarts out of that log. Don't add a `command:` to the web service in `compose.yaml`; it would drop that flag.
 - In production the admin session cookie is sent only over HTTPS.
 
 ## Privacy requests (ARCO)
 
 The privacy notice tells people to write to `CONTACT_EMAIL` to access, rectify or cancel their data, to oppose its use or to withdraw their consent. Run these commands on the VPS from the repository's directory. Emails are stored in lowercase.
 
-Each command asks for the person's address with `read` and hands it to psql as a variable, through stdin. Never paste an address into a double-quoted shell string: bash would run `$(...)` and backticks in it as root, and expand `$` in an address such as `ann$smith@example.com`. psql does not substitute variables in `-c`, so the SQL goes in through stdin. `:'email'` quotes the value for SQL. Type the address as it is, with no quotes or escapes.
+Each command asks for the person's address, and for any new value, with `read` and hands it to psql as a variable, through stdin. Never paste an address into a double-quoted shell string: bash would run `$(...)` and backticks in it as root, and expand `$` in an address such as `ann$smith@example.com`. psql does not substitute variables in `-c`, so the SQL goes in through stdin. `:'email'` quotes the value for SQL. Type each value as it is, with no quotes or escapes: a company such as `Macy's` goes in as `Macy's`, and a crafted one can't run SQL. Don't edit the SQL; there is nothing in it to fill in.
 
 **Access:**
 
@@ -217,18 +225,24 @@ The row also holds the consent text they accepted and a hash of their IP address
 
 ```bash
 read -r -p 'Email: ' email
-docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" <<'SQL'
-UPDATE waitlist SET company = 'New company' WHERE lower(email) = lower(:'email');
+read -r -p 'New company (empty to remove it): ' company
+docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" -v company="$company" <<'SQL'
+UPDATE waitlist SET company = NULLIF(:'company', '') WHERE lower(email) = lower(:'email');
 SQL
 ```
+
+An empty answer stores no company, which is how the app stores a sign-up without one.
 
 ```bash
 read -r -p 'Email: ' email
 read -r -p 'New email: ' new_email
 docker compose exec -T db psql -U app app -v ON_ERROR_STOP=1 -v email="$email" -v new_email="$new_email" <<'SQL'
-UPDATE waitlist SET email = lower(:'new_email') WHERE lower(email) = lower(:'email');
+UPDATE waitlist SET email = lower(:'new_email') WHERE lower(email) = lower(:'email')
+  AND NOT EXISTS (SELECT 1 FROM waitlist WHERE lower(email) = lower(:'new_email'));
 SQL
 ```
+
+`UPDATE 0` here means that the old address isn't on the list, or that the new one already is. Run the access command with each address to see which. The `NOT EXISTS` check is there on purpose: without it, an address that is already taken fails on the unique index, and Postgres writes the statement, with both addresses in it, to its log.
 
 **Cancellation, opposition or withdrawal of consent:**
 

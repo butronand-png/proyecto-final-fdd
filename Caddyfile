@@ -5,6 +5,28 @@
 # That is what makes FORWARDED_ALLOW_IPS="*" in the web service safe (uvicorn takes the leftmost entry). Adding
 # trusted_proxies, or a CDN in front, needs FORWARDED_ALLOW_IPS revisited first.
 
+# The site block has no log directive, so Caddy writes no access log. Its handlers still log a request when something
+# goes wrong, for instance when a visitor closes the connection while a response is being sent ("aborting with
+# incomplete response", at WARN). That line carries the visitor's address, headers and URL (the URL includes the
+# secret /r/{token} report links), and its error text repeats the visitor's address and port ("write tcp
+# 10.0.0.2:443->203.0.113.9:51234: connection reset by peer"). This filter deletes those request fields from every
+# line the default logger writes and replaces any address:port in the error text.
+{
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>client_ip delete
+				request>remote_port delete
+				request>headers delete
+				request>uri delete
+				error regexp "\d+\.\d+\.\d+\.\d+:\d+|\[[0-9a-fA-F:.]+\]:\d+" "<address>"
+			}
+		}
+	}
+}
+
 {$DOMAIN} {
 	encode gzip
 
@@ -25,9 +47,8 @@
 
 	reverse_proxy web:8000
 
-	# Without this block Caddy logs every 5xx (a 502 while web restarts, for instance) at ERROR with the visitor's IP,
-	# User-Agent and full URI, which includes the secret /r/{token} report links. A handled error is logged at DEBUG,
-	# below the default level, and the visitor still gets the same status.
+	# Without this block Caddy logs every 5xx (a 502 while web restarts, for instance) at ERROR. A handled error is
+	# logged at DEBUG, below the default level, and the visitor still gets the same status, with the security headers.
 	handle_errors {
 		respond "{err.status_code} {err.status_text}" {err.status_code}
 	}
