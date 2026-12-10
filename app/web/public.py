@@ -1,7 +1,9 @@
 """El sitio público: landing, metodología, privacidad, términos y la lista de espera (`POST /waitlist`).
 
 Sin cuentas ni sesión: el formulario no lleva token CSRF (R54), y lo protegen un campo trampa y un límite de
-intentos por IP. De la IP solo se guarda `sha256(SECRET_KEY + ip)`: ni se muestra ni se registra.
+intentos por IP. De la IP solo se guarda `sha256(SECRET_KEY + ip)`; no es irreversible para quien tenga la clave
+(el IPv4 tiene solo 2^32 valores), así que el aviso la llama "hash" y nunca "irrecuperable". El contenedor web
+arranca con `--no-access-log` para que uvicorn no escriba la IP en claro en sus logs.
 """
 from __future__ import annotations
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import html
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -131,6 +132,22 @@ async def test_privacy_names_the_law_the_rights_and_the_data():
                    "de los Particulares", "access", "rectification", "cancellation", "opposition", "ARCO",
                    "email", "company", "date of consent", "hashed IP address", "12 months"):
         assert needle in text, needle
+
+
+async def test_privacy_does_not_promise_the_hash_is_irreversible():
+    async with _client(_app()) as c:
+        r = await c.get("/privacy")
+    text = html.unescape(r.text).lower()
+    for claim in ("cannot recover", "one-way", "irreversible"):
+        assert claim not in text, claim
+    assert "we do not store the address itself" in text
+
+
+def test_the_web_container_does_not_write_an_access_log():
+    """El aviso dice que la IP solo se guarda con hash; el log de acceso de uvicorn la escribiría en claro."""
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    (cmd,) = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
+    assert '"uvicorn"' in cmd and '"--no-access-log"' in cmd
 
 
 async def test_terms_carry_the_notices_and_no_payments():
