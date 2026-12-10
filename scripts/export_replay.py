@@ -33,7 +33,7 @@ async def export_replay(store: Store, exp_id: int, out: Path) -> int:
                 cost_usd=r["cost_usd"], stop_reason=r["stop_reason"],
                 search_errors=r["search_errors"] or [], brands=r["brands"])
             line = {"query": exp["query"], "arm_code": r["code"], "idx": r["idx"], "result": result.to_json()}
-            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            f.write(json.dumps(line) + "\n")  # escapes ASCII: U+2028/U+2029/U+0085 crudos partirían la línea
     inputs = {k: exp[k] for k in ("query", "brand", "brand_aliases", "competitors", "sources")}
     out.with_suffix(".json").write_text(
         json.dumps(inputs, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

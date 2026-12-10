@@ -167,7 +167,9 @@ class ReplayEngine:
 
     @classmethod
     def from_jsonl(cls, path) -> ReplayEngine:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        # Solo "\n" separa registros: splitlines() también corta en U+2028, U+2029 y U+0085, que pueden venir
+        # sin escapar dentro de un texto o un título.
+        lines = Path(path).read_text(encoding="utf-8").split("\n")
         return cls([json.loads(line) for line in lines if line.strip()])
 
     async def run(self, req: RunRequest) -> RunResult:

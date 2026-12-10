@@ -62,6 +62,18 @@ async def test_replay_cycles_indexes_and_misses(tmp_path):
         await eng.run(RunRequest("q", "SRC:x.com", 0))
 
 
+async def test_replay_reads_lines_with_unicode_line_separators(tmp_path):
+    # U+2028, U+2029 y U+0085 sin escapar son válidos dentro de un JSON, pero str.splitlines() corta ahí.
+    odd = "a\u2028b\u2029c\u0085d"
+    res = RunResult(text=odd, results=[{"search": 0, "pos": 0, "url": "https://g2.com/x", "domain": "g2.com",
+                                        "title": odd}], cited=[], usage=Usage(), cost_usd=0.0, stop_reason="end_turn")
+    p = tmp_path / "r.jsonl"
+    rec = {"query": "q", "arm_code": "B0", "idx": 0, "result": res.to_json()}
+    p.write_text("\n" + json.dumps(rec, ensure_ascii=False) + "\n\n", encoding="utf-8")
+    r = await ReplayEngine.from_jsonl(p).run(RunRequest("q", "B0", 0))
+    assert r.text == odd and r.results[0]["title"] == odd
+
+
 async def test_two_pauses_keep_every_paused_response_in_order():
     p1 = fake_message([B(type="server_tool_use", id="a")], "pause_turn")
     p2 = fake_message([B(type="server_tool_use", id="b")], "pause_turn")

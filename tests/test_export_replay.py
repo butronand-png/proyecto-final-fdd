@@ -27,8 +27,8 @@ async def test_export_replay_roundtrip(store, exp, tmp_path):
 
     assert await export_replay(store, exp, out) == 2
 
-    lines = out.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2 and "ñandú" in lines[0]  # sin escapes ASCII
+    lines = out.read_text(encoding="utf-8").split("\n")
+    assert len(lines) == 3 and lines[2] == ""  # dos registros y el salto final
     first = json.loads(lines[0])
     assert first["query"] == "best crm?" and first["arm_code"] == "B0" and first["idx"] == 0
     assert first["result"]["usage"] == {"input_tokens": 1000, "output_tokens": 100, "searches": 1}
@@ -47,6 +47,22 @@ async def test_export_replay_roundtrip(store, exp, tmp_path):
     assert json.loads((tmp_path / "demo.json").read_text(encoding="utf-8")) == {
         "query": "best crm?", "brand": "monday", "brand_aliases": ["monday.com"],
         "competitors": ["HubSpot"], "sources": ["g2.com"]}
+
+
+async def test_export_replay_survives_unicode_line_separators(store, exp, tmp_path):
+    odd = "uno\u2028dos\u2029tres\u0085cuatro"
+    await store.ensure_arms(exp, baseline_arms(1, 0)[:1])
+    res = _result(odd)
+    res.results[0]["title"] = odd
+    await store.finish_run(f"{exp}|B0|0", res, [{"brand": "monday", "label": "recommended"}], 0.0)
+    await store.set_status(exp, "done")
+    out = tmp_path / "demo.jsonl"
+
+    assert await export_replay(store, exp, out) == 1
+
+    assert out.read_bytes().isascii()  # escapes \uXXXX: ningún separador de línea crudo en el archivo
+    r = await ReplayEngine.from_jsonl(out).run(RunRequest("best crm?", "B0", 0))
+    assert r.text == odd and r.results[0]["title"] == odd
 
 
 async def test_export_replay_missing_experiment(store, tmp_path):
