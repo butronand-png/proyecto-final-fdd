@@ -14,6 +14,9 @@ from app.store import Store
 
 TEST_DSN = os.environ.get("TEST_DATABASE_URL", "postgresql://app:app@localhost:5432/app_test")
 _HINT = "docker compose up -d db"
+# Lo que ninguna página ni el README dicen (A8): una sola lista para todas las pruebas. El segundo nombre se arma por
+# partes para que no quede escrito en el repo.
+FORBIDDEN = ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
 # Las variables que Settings leería del entorno: una por campo, sin distinguir mayúsculas, como pydantic-settings.
 _SETTINGS_VARS = {name.upper() for name in Settings.model_fields}
 

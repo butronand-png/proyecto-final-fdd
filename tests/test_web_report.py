@@ -25,6 +25,7 @@ from app.study import is_study
 from app.web.main import WEB_DIR, create_app
 from app.web.report import freq_vs_cause, tied_with
 from app.web.security import MemoryHits
+from tests.conftest import FORBIDDEN
 from tests.test_report import DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
 
 PW = "report page test password"
@@ -35,8 +36,6 @@ NOTICES = (
     "These are measured effects, not guarantees. A source with no detectable effect may still matter at a larger "
     "sample size.",
 )
-# Nombres que ninguna página muestra. El segundo se arma por partes para que tampoco quede escrito en el repo.
-FORBIDDEN = ("quitafuentes", "jen" + "ga")
 HEADLINE = "Your recommendation rate fell from 83% to 13% when g2.com was blocked."
 NONE_MOVED = "None of your sources moved your recommendation rate detectably at this sample size."
 # S7: los placebos se miden (con su intervalo y sin etiqueta), no "cambian" la tasa.

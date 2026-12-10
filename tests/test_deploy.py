@@ -19,11 +19,11 @@ import pytest
 import yaml
 
 from app.config import DEFAULT_SECRET_KEY
+from tests.conftest import FORBIDDEN
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 LOG_ROTATION = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
-FORBIDDEN = ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
 NOT_AFFILIATED = "Not affiliated with or endorsed by Anthropic."
 DAY_MIN = 24 * 60
 FAKE_DOCKER = """#!/bin/sh

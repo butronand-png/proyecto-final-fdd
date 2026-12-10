@@ -27,6 +27,7 @@ from app.pricing import Usage, estimate_experiment_cost, estimate_experiment_run
 from app.queue import ArqQueue, MemoryQueue
 from app.web.main import create_app
 from app.web.security import MemoryHits, RedisHits, check_password
+from tests.conftest import FORBIDDEN
 from tests.test_pipeline import FailingEngine, NeverExtractor, PartialCostError, ScriptedEngine
 
 PW = "correct horse battery staple"
@@ -380,7 +381,7 @@ async def test_pages_use_the_vendored_htmx_and_nothing_external(store, tmp_path)
     assert htmx.status_code == 200 and 'version:"2.' in htmx.text and css.status_code == 200
     for page in pages:
         assert re.search(r'(src|href|action)="(https?:)?//', page) is None  # sin CDN: la demo corre sin internet
-        assert "quitafuentes" not in page.lower()
+        assert not [word for word in FORBIDDEN if word in page.lower()]
     assert all('src="/static/vendor/htmx.min.js"' in p for p in pages[2:])
 
 

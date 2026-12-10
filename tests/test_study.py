@@ -33,7 +33,7 @@ from app.web.main import WEB_DIR, create_app
 from app.web.security import MemoryHits
 from app.web.report import freq_vs_cause, headline
 from app.web.study import detectable_sentence, histogram, summary_sentences
-from tests.conftest import TEST_DSN
+from tests.conftest import FORBIDDEN, TEST_DSN
 from tests.test_report import AL, DAY1, EXP, _study_ties, co_leader_runs, run, scenario, with_raws
 from tests.test_web_admin import _app as admin_app, _client as admin_client, csrf, login
 from tests.test_web_report import NOTICES, _contrast, _recommend, _rows, _visible
@@ -50,8 +50,6 @@ QUERIES = [
     "What's the best CRM for consultants and freelancers?",
     "What's the best open-source CRM?",
 ]
-# Lo que ninguna página pública dice. El segundo nombre se arma por partes para que no quede escrito en el repo.
-FORBIDDEN = ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
 NOT_AFFILIATED = "Not affiliated with or endorsed by Anthropic."
 CAPTION = ("Placebo arms block domains Claude did not retrieve for the question, so their effects show the normal "
            "run-to-run variation.")

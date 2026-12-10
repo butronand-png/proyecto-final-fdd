@@ -1,9 +1,12 @@
-"""La guarda de la base de pruebas en tests/conftest.py (O1).
+"""Lo compartido en tests/conftest.py: la guarda de la base de pruebas (O1) y la lista de palabras prohibidas (A8).
 
 La fixture `store` tira el esquema `public` de la base que nombra TEST_DATABASE_URL antes de cada prueba. Solo acepta
 una base cuyo nombre tenga `test` entre sus partes separadas por `_` (app_test, app_test_<etiqueta>), nunca `app`, y
 detiene la corrida con pytest.exit, no con un skip que escondería el error.
 """
+import re
+from pathlib import Path
+
 import psycopg
 import pytest
 
@@ -57,3 +60,12 @@ def test_the_store_fixture_stops_before_it_creates_or_opens_anything(monkeypatch
         request.getfixturevalue("store")
     assert stop.value.msg == STOP.format("'app'")
     assert calls == []
+
+
+def test_one_list_of_forbidden_words_for_every_test():
+    """A8: una sola lista con las cuatro palabras. Ningún módulo de prueba guarda su propia copia, que se desviaría
+    (la de test_web_report.py había perdido las dos últimas)."""
+    assert conftest.FORBIDDEN == ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
+    copies = [path.name for path in Path(__file__).parent.glob("test_*.py")
+              if re.search(r"^FORBIDDEN\b", path.read_text(encoding="utf-8"), re.M)]
+    assert copies == []

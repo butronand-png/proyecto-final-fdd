@@ -24,6 +24,7 @@ from app.queue import MemoryQueue
 from app.report import LEAK_ALERT, TRUNCATED_ALERT
 from app.web.main import create_app
 from app.web.security import MemoryHits
+from tests.conftest import FORBIDDEN
 from tests.test_web_report import _done
 
 SECRET = "waitlist test secret key, long enough"
@@ -47,8 +48,6 @@ LANDING_TEXTS = (
     CONSENT,
 )
 PAGES = ("/", "/methodology", "/privacy", "/terms")
-# Lo que ninguna página pública dice. El segundo nombre se arma por partes para que no quede escrito en el repo.
-FORBIDDEN = ("quitafuentes", "jen" + "ga", "get recommended", "perplexity")
 LEGAL_COMMENT = "<!-- revisar con abogado -->"
 FILL = "Please accept the privacy notice"
 IP = "192.0.2.10"  # la IP del cliente de pruebas
