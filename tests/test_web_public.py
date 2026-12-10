@@ -187,6 +187,7 @@ async def test_methodology_arm_sizes_come_from_the_settings(n_b0, n_sb, n_arm):
     full, study = n_b0 + n_sb + n_arm * 17, n_b0 + n_sb + n_arm * 12  # 10 fuentes o 5, más 4 dosis, 2 placebos y P16
     assert f"With 10 sources an experiment has {full} runs." in text
     assert f"The public study, which has no customer sources, has {study}." in text
+    assert f"With {n_arm} runs per arm" in text  # la sección de límites tampoco fija el tamaño
 
 
 async def test_methodology_describes_the_three_alerts_and_the_leak_line_of_the_report():
@@ -431,12 +432,32 @@ async def test_waitlist_checks_the_origin_against_the_host(store):
         none = await c.post("/waitlist", data=_form(email="b@example.com"))  # sin Origin (un cliente sin navegador)
         cross = await c.post("/waitlist", data=_form(email="c@example.com"), headers={"Origin": "https://evil.example"})
         port = await c.post("/waitlist", data=_form(email="d@example.com"), headers={"Origin": "http://test:8000"})
-        null = await c.post("/waitlist", data=_form(email="e@example.com"), headers={"Origin": "null"})
+        null_cross = await c.post("/waitlist", data=_form(email="e@example.com"),
+                                  headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
         with_port = await c.post("/waitlist", data=_form(email="f@example.com"),
                                  headers={"Origin": "http://test:8000", "Host": "test:8000"})
     assert same.status_code == none.status_code == with_port.status_code == 200
-    assert cross.status_code == port.status_code == null.status_code == 403
+    assert cross.status_code == port.status_code == null_cross.status_code == 403
     assert "Error 403" in cross.text and "noindex" in cross.text and "evil.example" not in cross.text
+    assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com"]
+
+
+@pytest.mark.db
+async def test_waitlist_accepts_origin_null_from_the_same_origin_and_refuses_it_cross_site(store):
+    """Con `Referrer-Policy: no-referrer` (Caddy, R60) Chrome manda `Origin: null` en todo POST de formulario, el del
+    mismo origen incluido: un `null` es un origen desconocido, no un sitio ajeno, y decide `Sec-Fetch-Site`."""
+    async with _client(_app(store)) as c:
+        same = await c.post("/waitlist", data=_form(email="a@example.com"),
+                            headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"})
+        bare = await c.post("/waitlist", data=_form(email="b@example.com"), headers={"Origin": "null"})
+        cross = await c.post("/waitlist", data=_form(email="c@example.com"),
+                             headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
+        sibling = await c.post("/waitlist", data=_form(email="d@example.com"),
+                               headers={"Origin": "null", "Sec-Fetch-Site": "same-site"})
+        nav = await c.post("/waitlist", data=_form(email="e@example.com"), headers={"Sec-Fetch-Site": "cross-site"})
+        none = await c.post("/waitlist", data=_form(email="f@example.com"), headers={"Sec-Fetch-Site": "none"})
+    assert same.status_code == bare.status_code == none.status_code == 200
+    assert cross.status_code == sibling.status_code == nav.status_code == 403
     assert [r["email"] for r in await _rows(store)] == ["a@example.com", "b@example.com", "f@example.com"]
 
 

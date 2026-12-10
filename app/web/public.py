@@ -96,9 +96,19 @@ def _printable(text: str) -> str:
 
 
 def _same_origin(request: Request) -> bool:
-    """Sin `Origin` (un cliente que no es navegador) pasa; con `Origin`, su host:puerto debe ser el de `Host`."""
+    """Un `Origin` con host se compara con `Host`; un `Origin` ausente o `null` es un origen desconocido.
+
+    Con `Referrer-Policy: no-referrer` (Caddy, R60) el navegador manda `Origin: null` en todo POST de formulario, el del
+    propio sitio incluido, así que `null` no se trata como un sitio ajeno. En ese caso, y sin `Origin`, decide
+    `Sec-Fetch-Site`: `cross-site` y `same-site` (otro subdominio) se rechazan; `same-origin`, `none` o su ausencia (un
+    cliente que no es navegador) pasan.
+    """
+    if request.headers.get("sec-fetch-site", "").lower() in ("cross-site", "same-site"):
+        return False
     origin = request.headers.get("origin")
-    return origin is None or urlsplit(origin).netloc.lower() == request.headers.get("host", "").lower()
+    if origin is None or origin.strip().lower() == "null":
+        return True
+    return urlsplit(origin).netloc.lower() == request.headers.get("host", "").lower()
 
 
 @public_router.post("/waitlist")
