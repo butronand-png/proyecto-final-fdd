@@ -58,19 +58,31 @@ async def report_runs_csv(request: Request, token: str) -> Response:
 def report_view(exp: dict, report: dict) -> dict[str, Any]:
     """Lo que la plantilla necesita además del reporte: las frases, los nombres a mostrar y la curva de dosis."""
     names, competitors = _brand_names(exp, report)
-    client_mode = report["mode"] == "client"
-    dose = _dose_view(report["dose"], names, client_mode)
+    study = is_study(report)
+    dose = _dose_view(report["dose"], names, study)
     return {
         "report": report,
         "brand": exp["brand"] or report["brand"],  # la marca como la escribió el usuario
+        "study": study,
         "headline": headline(report),
-        "brands": [_brand_row(b, names, competitors, client_mode) for b in report["brands"]],
+        "brands": [_brand_row(b, names, competitors, study) for b in report["brands"]],
         "placebo_line": placebo_line(report["placebos"]),
         "freq_vs_cause": freq_vs_cause(report["freq_vs_causal"]),
         "dose": dose,
         "chart": len(dose["doses"]) > 1,  # con solo B0 no hay curva
         "label_classes": LABEL_CLASSES,
     }
+
+
+def is_study(report: dict) -> bool:
+    """True si la marca analizada es la que eligió el pipeline: la más recomendada en B0 (modo estudio).
+
+    `report["mode"]` dice "study" siempre que no se escribieron fuentes, también con una marca escrita: entonces solo
+    se bloquean las 5 fuentes más recuperadas en B0, y la marca sigue siendo la del cliente. En un estudio el pipeline
+    toma al líder como marca, así que la fila del cliente es la del líder; si no lo es, la marca la escribió el usuario.
+    """
+    client = next((b for b in report["brands"] if b["is_client"]), None)
+    return report["mode"] == "study" and client is not None and client["is_leader"]
 
 
 def headline(report: dict) -> str:
@@ -134,14 +146,14 @@ def _brand_names(exp: dict, report: dict) -> tuple[dict[str, str], set[str]]:
     return names, competitors
 
 
-def _brand_row(b: dict, names: dict[str, str], competitors: set[str], client_mode: bool) -> dict:
+def _brand_row(b: dict, names: dict[str, str], competitors: set[str], study: bool) -> dict:
     """Una fila de la tabla de marcas. En modo estudio no hay "You": la marca analizada es el líder.
 
     Los papeles van unidos por " · " con un espacio sin corte antes del punto, para que en pantallas angostas
     una línea nunca empiece con el punto.
     """
     roles = []
-    if b["is_client"] and client_mode:
+    if b["is_client"] and not study:
         roles.append("You")
     if b["brand"] in competitors and not b["is_client"]:
         roles.append("Competitor")
@@ -150,10 +162,13 @@ def _brand_row(b: dict, names: dict[str, str], competitors: set[str], client_mod
     return {"name": names.get(b["brand"], b["brand"]), "roles": "\u00a0· ".join(roles), "b0": b["b0"], "sb": b["sb"]}
 
 
-def _dose_view(dose: dict, names: dict[str, str], client_mode: bool) -> dict:
+def _dose_view(dose: dict, names: dict[str, str], study: bool) -> dict:
     """La curva de dosis con el nombre de cada serie: la marca y su papel, "(you)" o "(leader)". En modo estudio
-    la única serie es la del líder."""
-    series = [{**s, "label": f"{names.get(s['brand'], s['brand'])} "
-                             f"({'you' if s['role'] == 'client' and client_mode else 'leader'})"}
-              for s in dose["series"]]
+    la única serie es la del líder (el cliente es el líder): lleva el papel "leader", que también elige su estilo
+    en la gráfica."""
+    series = []
+    for s in dose["series"]:
+        role = "leader" if study else s["role"]
+        label = f"{names.get(s['brand'], s['brand'])} ({'you' if role == 'client' else 'leader'})"
+        series.append({**s, "role": role, "label": label})
     return {"doses": dose["doses"], "series": series}

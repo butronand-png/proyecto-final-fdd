@@ -15,7 +15,7 @@
 </section>
 {% else %}
 <p class="report-meta">Claude Haiku 5.5 via API · {{ report.n_runs }} runs · {{ report.date }}</p>
-{% if report.mode == "study" %}
+{% if study %}
 <p class="muted">Study mode: the analyzed brand is {{ brand }}, the brand Claude recommended most in the baseline. “Your rate” on this page means its recommendation rate.</p>
 {% endif %}
 

@@ -22,6 +22,7 @@ from app.pricing import Usage
 from app.queue import MemoryQueue
 from app.report import build_report
 from app.web.main import create_app
+from app.web.report import is_study
 from app.web.security import MemoryHits
 from tests.test_report import EXP, run, scenario
 
@@ -241,13 +242,44 @@ async def test_a_source_arm_without_ok_runs_shows_no_data(store, tmp_path):
 
 @pytest.mark.db
 async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
-    # Modo estudio: sin fuentes ni competidores; el pipeline deja como marca la más recomendada en B0.
+    # Modo estudio: sin marca ni fuentes; el pipeline deja como marca la más recomendada en B0 (aquí ya puesta).
     _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []})
     page = (await _get(store, tmp_path, f"/r/{token}")).text
     assert ("Study mode: the analyzed brand is hubspot, the brand Claude recommended most in the baseline."
             in html.unescape(page))
     assert [row for row in _rows(page) if row.startswith("hubspot")] == ["hubspot Leader 95% [83%, 99%] 90% [70%, 97%]"]
-    assert [s["label"] for s in _dose(page)["series"]] == ["hubspot (leader)"]
+    # Su única serie es la del líder: se llama así y lleva ese papel, que es el que elige el estilo en report.js.
+    assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [("hubspot (leader)", "leader")]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("brand, row", [
+    ("Monday", "Monday You 83% [68%, 91%] 10% [3%, 30%]"),
+    ("Pipedrive", "Pipedrive You 0% [0%, 9%] 0% [0%, 16%]"),  # nunca recomendada en B0
+])
+async def test_a_typed_brand_without_sources_is_the_client_not_a_study(store, tmp_path, brand, row):
+    # Sin fuentes el reporte dice mode "study" (se bloquean las 5 más recuperadas en B0), pero la marca la escribió
+    # el usuario y no es el líder: la página es la del cliente, sin la frase del modo estudio.
+    _, token = await _done(store, {**EXP, "brand": brand, "sources": []})
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert "Study mode" not in page
+    rows = _rows(page)
+    assert row in rows and "HubSpot Competitor · Leader 95% [83%, 99%] 90% [70%, 97%]" in rows
+    assert [(s["label"], s["role"]) for s in _dose(page)["series"]] == [
+        (f"{brand} (you)", "client"), ("HubSpot (leader)", "leader")]
+    text = _text(page)
+    assert f"{brand} (you): trend" in text and "HubSpot (leader): trend" in text
+
+
+def test_is_study_only_when_the_analyzed_brand_is_the_leader_without_sources():
+    def report(brand: str, sources: list[str]) -> dict:
+        exp = {**EXP, "brand": brand, "sources": sources}
+        return build_report(exp, scenario(), aliases=AliasMap.for_experiment(brand, [], exp["competitors"]))
+
+    assert is_study(report("hubspot", [])) is True  # el pipeline dejó al líder como marca
+    assert is_study(report("monday", [])) is False  # mode "study", pero la marca escrita no es el líder
+    assert is_study(report("hubspot", ["g2.com"])) is False  # con fuentes es del cliente, aunque sea el líder
+    assert is_study(report("!!!", [])) is False  # sin letras ni números se normaliza a "": no hay fila del cliente
 
 
 @pytest.mark.db
