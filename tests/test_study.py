@@ -34,7 +34,7 @@ from app.web.security import MemoryHits
 from app.web.report import freq_vs_cause, headline
 from app.web.study import detectable_sentence, histogram, summary_sentences
 from tests.conftest import TEST_DSN
-from tests.test_report import AL, EXP, run, scenario, with_raws
+from tests.test_report import AL, DAY1, EXP, _study_ties, run, scenario, with_raws
 from tests.test_web_report import NOTICES, _contrast, _recommend, _rows, _visible
 
 QUERIES = [
@@ -68,8 +68,17 @@ SAME = {"SRC:g2.com": 5, "SRC:capterra.com": 27, "SRC:reddit.com": 29, "SRC:nobo
 DIFFERENT = {"SRC:g2.com": 27, "SRC:capterra.com": 5, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
 STILL = {"SRC:g2.com": 27, "SRC:capterra.com": 26, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
 QUIET = {"SRC:g2.com": 26, "SRC:capterra.com": 27, "SRC:reddit.com": 29, "SRC:nobody.example": 28, **PLACEBOS}
-HEADLINE = ("In {}, the source with the largest measured effect on the leader's recommendation rate was not the one "
-            "Claude retrieved most often.")
+HEADLINE = ("In {}, the source with the largest measured effect on the leader's recommendation rate was not among the "
+            "sources Claude retrieved most often.")
+# Por qué no se compara una pregunta cuyas fuentes medidas empatan en el conteo de B0 (R88).
+TIED_ONE = ("1 question could not be compared: Claude retrieved all its tested sources with a measured effect in the "
+            "same number of baseline runs, so frequency can't tell them apart.")
+TIED_MANY = ("{} questions could not be compared: in each, Claude retrieved all the tested sources with a measured "
+             "effect in the same number of baseline runs, so frequency can't tell them apart.")
+NO_DATA = "No question could be compared for lack of data."
+# El B0 de la pregunta 1 del día 1: las 5 fuentes del estudio salen en las 60 corridas; fluidcrm.io tiene el mayor
+# efecto (−30 pts, detectable).
+DAY1_KS = dict(zip(DAY1[:5], (22, 20, 23, 15, 21)))
 NOISE_REST = "the rest may be run-to-run noise, so compare them with the placebo effects below."
 STUDY_EXP = {**EXP, "brand": "hubspot", "sources": [], "competitors": []}  # lo que deja el pipeline (R28)
 BINS_TO_ZERO = ["−80", "−70", "−60", "−50", "−40", "−30", "−20", "−10", "0"]
@@ -125,7 +134,7 @@ def _report(sources: list[dict], *, placebos: tuple = (), brand: str = "hubspot"
             spearman: float | None = None) -> dict:
     """Un reporte con solo lo que lee la agregación."""
     return {"query": "best crm?", "brand": brand, "brands": [{"brand": brand}] if brands is None else brands,
-            "sources": sources, "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
+            "n_b0": 60, "sources": sources, "placebos": [{"arm": f"PL:{i}", "diff": d} for i, d in enumerate(placebos)],
             "freq_vs_causal": {"spearman": spearman}}
 
 
@@ -141,8 +150,10 @@ def test_the_task9_report_twice_has_the_same_top_source_in_both_questions():
     assert (study["n_compared"], study["n_top_differs"], study["n_top_detectable"]) == (2, 0, 2)
     row = study["rows"][0]
     assert (row["query"], row["brand"], row["brand_display"]) == (EXP["query"], "monday", "monday")
-    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == ("g2.com", "g2.com", 1)
-    assert row["top_by_effect_label"] == LABEL_MOVES
+    assert (row["most_retrieved"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (["g2.com"], "g2.com", 1)
+    assert (row["most_retrieved_runs"], row["n_b0"], row["top_by_effect_b0_runs"], row["comparison"]) == (
+        30, 40, 30, "compared")
+    assert row["top_by_effect_label"] == LABEL_MOVES and row["top_by_effect_freq_tied"] is False
     assert row["max_effect"] == pytest.approx(-0.6917, abs=1e-4)  # con signo: bloquear g2.com baja la tasa
     assert row["spearman"] == pytest.approx(0.5)
 
@@ -156,8 +167,8 @@ def test_with_the_main_source_changed_half_the_questions_differ():
     assert study["share_top_differs"] == 0.5
     assert (study["n_compared"], study["n_top_differs"], study["n_top_detectable"]) == (2, 1, 2)
     row = study["rows"][1]
-    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (
-        "g2.com", "capterra.com", 3)
+    assert (row["most_retrieved"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (
+        ["g2.com"], "capterra.com", 3)
     assert row["max_effect"] == pytest.approx(4 / 30 - 33 / 40) and row["top_by_effect_label"] == LABEL_MOVES
 
 
@@ -184,7 +195,7 @@ def test_when_the_most_retrieved_source_ties_the_largest_effect_the_question_doe
     assert (s["g2.com"]["diff"], s["g2.com"]["q"]) == (s["capterra.com"]["diff"], s["capterra.com"]["q"])
     study = aggregate_study([report])
     row = study["rows"][0]
-    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == ("g2.com", "g2.com", 1)
+    assert (row["most_retrieved"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (["g2.com"], "g2.com", 1)
     assert row["max_effect"] == pytest.approx(-0.30) and row["top_by_effect_label"] == LABEL_MOVES
     assert (study["n_compared"], study["n_top_differs"], study["share_top_differs"]) == (1, 0, 0.0)
 
@@ -213,13 +224,14 @@ def test_a_tie_of_opposite_sign_goes_to_the_smaller_q_then_to_the_rank_not_to_th
 
 
 def test_the_report_and_the_study_row_name_the_same_largest_effect():
-    # R74: el empate de R69. g2.com (la más recuperada: 60 corridas) y capterra.com (50) bajan a 15 de 30 contra 48 de
-    # 60 en B0: el mismo efecto (−30 pts) y la misma q. La fila de /study y el reporte enlazado (top_causal, el titular y
-    # la frase) nombran la misma fuente, g2.com, porque comparten la llave (`app.report.effect_key`).
+    # R74: el empate de R69. g2.com (la más recuperada: 60 corridas) y capterra.com (50) bajan a 15 de 30 contra 48
+    # de 60 en B0: el mismo efecto (−30 pts) y la misma q. La fila de /study y el reporte enlazado (top_causal, el
+    # titular y la frase) nombran la misma fuente, g2.com, porque comparten la llave (`app.report.effect_key`).
     report = _five_sources({"g2.com": 15, "reddit.com": 24, "capterra.com": 15, "forbes.com": 25, "zapier.com": 23})
     row = aggregate_study([report])["rows"][0]
     assert report["freq_vs_causal"]["top_causal"] == row["top_by_effect"] == "g2.com"
-    assert headline(report, "HubSpot") == "HubSpot's recommendation rate fell from 80% to 50% when g2.com was blocked."
+    assert headline(report, "HubSpot") == (
+        "HubSpot's recommendation rate fell from 80% to 50% when g2.com was blocked.")
     assert freq_vs_cause(report["freq_vs_causal"], "HubSpot").startswith(
         "Of the sources that moved HubSpot's rate detectably, g2.com had the largest effect; it was #1 by how often")
 
@@ -245,8 +257,8 @@ def test_a_question_whose_most_retrieved_source_has_no_effect_is_listed_but_not_
                              failed=("g2.com",))
     study = aggregate_study([no_first, _study_report(SAME)])
     row = study["rows"][0]
-    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (
-        "g2.com", "capterra.com", 3)
+    assert (row["most_retrieved"], row["top_by_effect"], row["top_by_effect_freq_rank"], row["comparison"]) == (
+        ["g2.com"], "capterra.com", 3, "no_data")
     assert row["top_by_effect_label"] == LABEL_MOVES and row["max_effect"] == pytest.approx(-0.30)
     assert (study["n_queries"], study["n_compared"], study["n_top_differs"], study["share_top_differs"]) == (
         2, 1, 0, 0.0)
@@ -260,7 +272,7 @@ def test_the_most_retrieved_source_is_the_lowest_rank_not_the_first_listed():
     sources = [_source("c.com", 3, -0.5, 0.01, LABEL_MOVES), _source("b.com", None, 0.2, 0.4, LABEL_POSSIBLE),
                _source("a.com", 1, 0.0, 0.9)]
     row = aggregate_study([_report(sources)])["rows"][0]
-    assert (row["top_by_frequency"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == ("a.com", "c.com", 3)
+    assert (row["most_retrieved"], row["top_by_effect"], row["top_by_effect_freq_rank"]) == (["a.com"], "c.com", 3)
 
 
 def test_missing_values_are_none_and_stay_out_of_the_share():
@@ -273,19 +285,76 @@ def test_missing_values_are_none_and_stay_out_of_the_share():
     study = aggregate_study(reports)
     rows = study["rows"]
     assert rows[0]["spearman"] == 0.2 and rows[1]["spearman"] is None
-    assert rows[1]["top_by_frequency"] == "a.com"
+    assert rows[1]["most_retrieved"] == ["a.com"]
     assert [rows[1][k] for k in ("top_by_effect", "top_by_effect_freq_rank", "top_by_effect_label", "max_effect")] == [
         None, None, None, None]
-    assert (rows[2]["top_by_frequency"], rows[2]["top_by_effect"], rows[2]["top_by_effect_freq_rank"]) == (
-        None, "x.com", None)
-    assert (rows[3]["top_by_frequency"], rows[3]["top_by_effect"]) == (None, None)
+    assert (rows[2]["most_retrieved"], rows[2]["top_by_effect"], rows[2]["top_by_effect_freq_rank"]) == (
+        [], "x.com", None)
+    assert (rows[3]["most_retrieved"], rows[3]["top_by_effect"]) == ([], None)
+    assert [r["comparison"] for r in rows] == ["compared", "no_data", "no_data", "no_data"]
     assert study["real_effects"] == [-0.4, 0.1, -0.2]
     assert (study["n_compared"], study["n_top_differs"], study["n_top_detectable"]) == (1, 0, 1)
     assert study["share_top_differs"] == 0.0
     assert aggregate_study(reports[1:])["share_top_differs"] is None  # ninguna pregunta tiene los dos valores
     assert aggregate_study([]) == {"n_queries": 0, "rows": [], "real_effects": [], "placebo_effects": [],
-                                   "share_top_differs": None, "n_compared": 0, "n_top_differs": 0,
+                                   "share_top_differs": None, "n_compared": 0, "n_top_differs": 0, "n_tied": 0,
                                    "n_top_detectable": 0, "n_differs_detectable": 0}
+
+
+def test_a_question_whose_tested_sources_all_tie_in_retrieval_is_listed_but_not_compared():
+    # S1 (R88): las 5 fuentes salen en las 60 corridas de B0, así que la frecuencia no distingue a ninguna. La pregunta
+    # no entra en m ni en k, aunque el mayor efecto sea de fluidcrm.io, la cuarta por orden alfabético.
+    study = aggregate_study([_study_ties(DAY1_KS, [list(DAY1)] * 60)])
+    row = study["rows"][0]
+    assert row["most_retrieved"] == list(DAY1[:5]) and (row["most_retrieved_runs"], row["n_b0"]) == (60, 60)
+    assert (row["top_by_effect"], row["top_by_effect_freq_rank"], row["top_by_effect_freq_tied"]) == (
+        "fluidcrm.io", 1, True)
+    assert row["comparison"] == "tied" and row["top_by_effect_label"] == LABEL_MOVES
+    assert (study["n_compared"], study["n_top_differs"], study["n_tied"], study["share_top_differs"]) == (0, 0, 1, None)
+    assert summary_sentences(study) == [TIED_ONE]
+
+
+def test_a_largest_effect_tied_for_the_most_retrieved_does_not_differ():
+    # a.com y b.com salen en las 60 corridas de B0; c, d y e en menos. El mayor efecto es de b.com, empatada en la cima:
+    # la pregunta se compara y no difiere (antes a.com era "la más recuperada" solo por su nombre).
+    names = ("a.com", "b.com", "c.com", "d.com", "e.com")
+    b0 = [[d for d, m in zip(names, (60, 60, 50, 45, 40)) if i < m] for i in range(60)]
+    study = aggregate_study([_study_ties(dict(zip(names, (24, 15, 24, 25, 23))), b0)])
+    row = study["rows"][0]
+    assert (row["most_retrieved"], row["most_retrieved_runs"], row["comparison"]) == (
+        ["a.com", "b.com"], 60, "compared")
+    assert (row["top_by_effect"], row["top_by_effect_freq_rank"], row["top_by_effect_freq_tied"]) == ("b.com", 1, True)
+    assert (study["n_compared"], study["n_top_differs"], study["n_tied"]) == (1, 0, 0)
+    # Con la cima estricta el camino normal sigue igual: c.com, la tercera, tiene el mayor efecto y difiere.
+    study = aggregate_study([_study_ties(dict(zip(names, (24, 24, 15, 25, 23))), b0)])
+    assert (study["rows"][0]["top_by_effect"], study["n_compared"], study["n_top_differs"]) == ("c.com", 1, 1)
+    b0 = [[d for d, m in zip(names, (60, 55, 50, 45, 40)) if i < m] for i in range(60)]
+    study = aggregate_study([_study_ties(dict(zip(names, (24, 15, 24, 25, 23))), b0)])
+    assert (study["rows"][0]["most_retrieved"], study["rows"][0]["top_by_effect"], study["n_top_differs"]) == (
+        ["a.com"], "b.com", 1)
+
+
+def test_a_question_with_a_single_measured_source_is_not_compared():
+    # Con una sola fuente medida no hay con qué compararla: la pregunta queda fuera de m, por falta de datos.
+    one = _report([_source("a.com", 1, -0.4, 0.01, LABEL_MOVES), _source("b.com", 2, None, None)])
+    study = aggregate_study([one])
+    assert (study["rows"][0]["comparison"], study["n_compared"], study["n_tied"]) == ("no_data", 0, 0)
+    assert summary_sentences(study) == [NO_DATA]
+
+
+def test_the_summary_says_why_the_other_questions_could_not_be_compared():
+    tied = _study_ties(DAY1_KS, [list(DAY1)] * 60)
+    no_first = _study_report(DIFFERENT, failed=("SRC:g2.com",))  # la más recuperada sin corridas ok
+    study = aggregate_study([_study_report(SAME), tied, no_first, tied])
+    assert (study["n_queries"], study["n_compared"], study["n_tied"]) == (4, 1, 2)
+    assert summary_sentences(study) == [
+        HEADLINE.format("0 of 1 question"), "That effect was detectable at this sample size.", TIED_MANY.format(2),
+        "The remaining 1 question could not be compared for lack of data."]
+    # Sin ninguna comparada, la de los empates va primero; si solo faltan datos, una sola frase.
+    assert summary_sentences(aggregate_study([tied, no_first])) == [
+        TIED_ONE, "The remaining 1 question could not be compared for lack of data."]
+    assert summary_sentences(aggregate_study([tied, tied])) == [TIED_MANY.format(2)]
+    assert summary_sentences(aggregate_study([no_first])) == [NO_DATA]
 
 
 def test_placebo_effects_skip_arms_without_data():
@@ -341,9 +410,7 @@ def test_the_summary_counts_the_questions_behind_the_share():
     assert summary_sentences(aggregate_study([_study_report(SAME)])) == [
         HEADLINE.format("0 of 1 question"), "That effect was detectable at this sample size."]
     nothing = aggregate_study([_report([_source("x.com", None, -0.3, 0.01, LABEL_MOVES)])])
-    assert summary_sentences(nothing) == [
-        "No question has both a source Claude retrieved in the baseline and a measured effect, so the two can't be "
-        "compared."]
+    assert summary_sentences(nothing) == [NO_DATA]
 
 
 def test_when_no_question_differs_the_second_sentence_counts_the_compared_ones():
@@ -469,11 +536,12 @@ async def test_one_public_experiment_shows_its_question_and_links_its_report(sto
     assert "Claude Haiku 5.5 via API · 1 question · 2026-12-12" in text
     rows = _rows(page)
     assert "Question Source with the largest effect Effect" in rows
-    assert (f"{QUERIES[0]} Leader: HubSpot Most retrieved: g2.com Spearman: 0.50 g2.com Retrieved in baseline: #1 "
-            "Moves the leader's rate −78 pts") in rows
+    assert (f"{QUERIES[0]} Leader: HubSpot Most retrieved: g2.com, in 30 of 40 baseline runs Spearman: 0.50 g2.com "
+            "Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate −78 pts") in rows
     assert 'class="verdict verdict-moves"' in page
     assert ("In 0 of 1 question, the source with the largest measured effect on the leader's recommendation rate was "
-            "not the one Claude retrieved most often. That effect was detectable at this sample size.") in text
+            "not among the sources Claude retrieved most often. That effect was detectable at this sample size."
+            ) in text
     # El histograma: el JSON para la gráfica y la misma tabla para leerlo sin JS.
     data = _study_data(page)
     assert [b["tick"] for b in data["bins"]] == BINS_TO_ZERO
@@ -505,12 +573,12 @@ async def test_the_summary_counts_the_questions_and_the_rows_go_newest_first(sto
     assert "could not be compared" not in text
     rows = [row for row in _rows(page) if " Leader: " in row]
     assert rows == [
-        f"{QUERIES[2]} Leader: hubspot Most retrieved: g2.com Spearman: −0.50 capterra.com Retrieved in baseline: #3 "
-        "No detectable effect at this sample size −8 pts",
-        f"{QUERIES[1]} Leader: hubspot Most retrieved: g2.com Spearman: −0.50 capterra.com Retrieved in baseline: #3 "
-        "Moves the leader's rate −78 pts",
-        f"{QUERIES[0]} Leader: hubspot Most retrieved: g2.com Spearman: 0.50 g2.com Retrieved in baseline: #1 Moves "
-        "the leader's rate −78 pts",
+        f"{QUERIES[2]} Leader: hubspot Most retrieved: g2.com, in 30 of 40 baseline runs Spearman: −0.50 capterra.com "
+        "Retrieved in baseline: #3, in 10 of 40 runs No detectable effect at this sample size −8 pts",
+        f"{QUERIES[1]} Leader: hubspot Most retrieved: g2.com, in 30 of 40 baseline runs Spearman: −0.50 capterra.com "
+        "Retrieved in baseline: #3, in 10 of 40 runs Moves the leader's rate −78 pts",
+        f"{QUERIES[0]} Leader: hubspot Most retrieved: g2.com, in 30 of 40 baseline runs Spearman: 0.50 g2.com "
+        "Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate −78 pts",
     ]
     data = _study_data(page)
     assert [b["tick"] for b in data["bins"]] == BINS_TO_ZERO
@@ -573,8 +641,26 @@ async def test_a_question_that_could_not_be_compared_is_listed_but_not_counted(s
     assert (f"{HEADLINE.format('0 of 1 question')} That effect was detectable at this sample size. The remaining 1 "
             "question could not be compared for lack of data. Questions") in text
     rows = [row for row in _rows(page) if " Leader: " in row]
-    assert rows[0] == (f"{QUERIES[1]} Leader: hubspot Most retrieved: g2.com Spearman: no data capterra.com "
-                       "Retrieved in baseline: #3 Moves the leader's rate −78 pts")
+    assert rows[0] == (f"{QUERIES[1]} Leader: hubspot Most retrieved: g2.com, in 30 of 40 baseline runs Spearman: no "
+                       "data capterra.com Retrieved in baseline: #3, in 10 of 40 runs Moves the leader's rate −78 pts")
+
+
+@pytest.mark.db
+async def test_a_question_whose_sources_tie_lists_them_and_says_why_it_is_not_compared(store, tmp_path):
+    # S1: la fila nombra hasta 3 de las fuentes empatadas en la cima, "and N more", con su conteo; la pregunta no
+    # cuenta en "In k of m", y una frase dice por qué.
+    await _experiment(store, _study_report(SAME, QUERIES[0], day=13), public=True, day=13)
+    await _experiment(store, _study_ties(DAY1_KS, [list(DAY1)] * 60), public=True, day=14)
+    page = (await _get(store, tmp_path)).text
+    text = _visible(page)
+    assert (f"{HEADLINE.format('0 of 1 question')} That effect was detectable at this sample size. {TIED_ONE} "
+            "Questions") in text
+    rows = [row for row in _rows(page) if " Leader: " in row]
+    assert rows[0] == (
+        f"{EXP['query']} Leader: hubspot Most retrieved: amworldgroup.com, bestcrmforconsultants.com, crmcompared.com "
+        "and 2 more, each in 60 of 60 baseline runs Spearman: no data fluidcrm.io Retrieved in baseline: #1 (tied), in "
+        "60 of 60 runs Moves the leader's rate −30 pts")
+    assert "amworldgroup.<wbr>com, bestcrmforconsultants.<wbr>com, crmcompared.<wbr>com and 2 more" in page
 
 
 async def test_the_histogram_script_is_served_and_its_colors_are_readable(tmp_path):

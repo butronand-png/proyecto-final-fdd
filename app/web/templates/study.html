@@ -1,5 +1,5 @@
 {% extends "public.html" %}
-{% from "_macros.html" import domain %}
+{% from "_macros.html" import domain, domains %}
 {% block title %}CRM study · {{ product_name }}{% endblock %}
 {% block head %}{% if histogram %}
 <script src="/static/vendor/chart.umd.min.js" defer></script>
@@ -14,7 +14,7 @@
 </section>
 {% else %}
 <p class="report-meta">Claude Haiku 5.5 via API · {{ n_queries }} question{{ "" if n_queries == 1 else "s" }} · {{ dates }}</p>
-<p>Claude answered each question many times with web search. The analyzed brand is the one Claude recommended most in those baseline runs, the leader. The 5 domains Claude retrieved most were then blocked one at a time, and the leader's recommendation rate was compared with the baseline.</p>
+<p>Claude answered each question many times with web search. The analyzed brand is the one Claude recommended most in those baseline runs, the leader. Then the 5 domains Claude retrieved in the most baseline runs were blocked one at a time, and the leader's recommendation rate was compared with the baseline. Domains retrieved in the same number of runs were taken in alphabetical order, so a domain that was not tested may have been retrieved as often as one that was.</p>
 
 <section class="card headline-card">
   {% for sentence in summary %}
@@ -33,9 +33,9 @@
         {% for row in rows %}
         <tr>
           <th scope="row"><a href="/r/{{ row.public_token }}">{{ row.query }}</a> <span class="sub">Leader: {{ row.brand_display }}</span>
-            <span class="sub">Most retrieved: {% if row.top_by_frequency %}{{ domain(row.top_by_frequency) }}{% else %}no data{% endif %}</span>
+            <span class="sub">Most retrieved: {% if row.most_retrieved %}{{ domains(row.most_retrieved) }}, {% if row.most_retrieved|length > 1 %}each {% endif %}in {{ row.most_retrieved_runs }} of {{ row.n_b0 }} baseline runs{% else %}no data{% endif %}</span>
             <span class="sub">Spearman: {{ row.spearman|rho }}</span></th>
-          <td>{% if row.top_by_effect %}{{ domain(row.top_by_effect) }} <span class="sub">{% if row.top_by_effect_freq_rank %}Retrieved in baseline: #{{ row.top_by_effect_freq_rank }}{% else %}not retrieved in baseline{% endif %}</span>
+          <td>{% if row.top_by_effect %}{{ domain(row.top_by_effect) }} <span class="sub">{{ row.top_by_effect_retrieval }}</span>
             <span class="verdict verdict-{{ label_classes.get(row.top_by_effect_label, 'none') }}">{{ row.top_by_effect_label|verdict(true) }}</span>{% else %}no data{% endif %}</td>
           <td class="num">{{ row.max_effect|pts }}</td>
         </tr>
@@ -43,7 +43,7 @@
       </tbody>
     </table>
   </div>
-  <p class="hint">Most retrieved: the domain Claude retrieved in the most baseline runs. Source with the largest effect: the tested source whose measured effect (the leader's recommendation rate with it blocked minus the baseline rate) is largest in absolute value, with its rank by retrieval and its effect in percentage points. Spearman: the correlation between how often Claude retrieved each tested source in the baseline and the size of its effect. Each question links to its full report.</p>
+  <p class="hint">Most retrieved: the tested source Claude retrieved in the most baseline runs, or every tested source tied for the most, and in how many runs. When all the tested sources with a measured effect tie, frequency can't single one out, so the question is listed but left out of the count above. Source with the largest effect: the tested source whose measured effect (the leader's recommendation rate with it blocked minus the baseline rate) is largest in absolute value, with its rank by retrieval and its effect in percentage points. Spearman: the correlation between how often Claude retrieved each tested source in the baseline and the size of its effect. Each question links to its full report.</p>
 </section>
 
 {% if histogram %}{% set real, placebo = histogram.series %}

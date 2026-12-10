@@ -1,2 +1,4 @@
 {# Un dominio que solo se parte después de sus puntos ("softwareadvice.<wbr>com"): en un teléfono no ensancha la tabla. #}
 {% macro domain(name) %}{% for part in name.split(".") %}{% if not loop.first %}.<wbr>{% endif %}{{ part }}{% endfor %}{% endmacro %}
+{# Varios dominios: hasta `limit` por nombre y "and N more" ("a.com, b.com and c.com"; "a.com, b.com, c.com and 2 more"). #}
+{% macro domains(names, limit=3) %}{% set more = names|length - limit %}{% for name in names[:limit] %}{% if not loop.first %}{% if loop.last and more <= 0 %} and {% else %}, {% endif %}{% endif %}{{ domain(name) }}{% endfor %}{% if more > 0 %} and {{ more }} more{% endif %}{% endmacro %}

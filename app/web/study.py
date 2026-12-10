@@ -16,7 +16,7 @@ from fastapi.responses import Response
 from app.study import aggregate_study
 from app.web.common import render, store_of
 from app.web.formatting import signed, whole_points
-from app.web.report import LABEL_CLASSES, is_study
+from app.web.report import LABEL_CLASSES, is_study, retrieval_note
 
 study_router = APIRouter()
 
@@ -24,6 +24,7 @@ BIN_PTS = 10  # el ancho de cada barra del histograma, en puntos porcentuales
 MAX_PTS = 100  # un efecto nunca pasa de ±100 puntos
 SERIES = {"real": "Tested sources", "placebo": "Placebos"}
 NOISE = "may be run-to-run noise, so compare {} with the placebo effects below."
+NO_DATA = "No question could be compared for lack of data."
 
 
 @study_router.get("/study")
@@ -44,7 +45,9 @@ def study_view(experiments: list[dict]) -> dict[str, Any]:
     study = aggregate_study([e["report"] for e in experiments])
     dates = sorted(e["report"]["date"] for e in experiments)
     return {
-        "rows": [{**row, "public_token": e["public_token"]}
+        "rows": [{**row, "public_token": e["public_token"], "top_by_effect_retrieval": retrieval_note(
+                     row["top_by_effect_freq_rank"], row["top_by_effect_freq_tied"], row["top_by_effect_b0_runs"],
+                     row["n_b0"])}
                  for row, e in zip(study["rows"], experiments, strict=True)],
         "n_queries": study["n_queries"],
         "dates": dates[0] if dates[0] == dates[-1] else f"{dates[0]} to {dates[-1]}",
@@ -57,19 +60,35 @@ def study_view(experiments: list[dict]) -> dict[str, Any]:
 def summary_sentences(study: dict) -> list[str]:
     """La frase de `share_top_differs` con los conteos que la forman (k de m); cuántos de esos k mayores efectos se
     detectan, o de los m si k es 0 (R70): sin efectos reales, k/m ronda 0.8 por azar con 5 fuentes, así que k solo
-    dice algo junto a cuántos se detectan; y, si alguna pregunta no se pudo comparar, cuántas."""
-    m, k = study["n_compared"], study["n_top_differs"]
-    if m == 0:
-        return ["No question has both a source Claude retrieved in the baseline and a measured effect, so the two "
-                "can't be compared."]
-    sentences = [f"In {k} of {m} question{'' if m == 1 else 's'}, the source with the largest measured effect on the "
-                 "leader's recommendation rate was not the one Claude retrieved most often.",
-                 detectable_sentence(study["n_differs_detectable"], k) if k else
-                 detectable_sentence(study["n_top_detectable"], m)]
-    if (rest := study["n_queries"] - m) > 0:
-        sentences.append(f"The remaining {rest} question{'' if rest == 1 else 's'} could not be compared for lack of "
-                         "data.")
+    dice algo junto a cuántos se detectan. Luego, por qué no se compararon las demás: sus fuentes medidas empataban en
+    el conteo de B0 (R88) o les faltaban datos. Sin ninguna comparada, la primera frase es la de los empates, o una
+    sola si a todas les faltan datos."""
+    m, k, tied = study["n_compared"], study["n_top_differs"], study["n_tied"]
+    lacking = study["n_queries"] - m - tied
+    if m == 0 and tied == 0:
+        return [NO_DATA]
+    sentences = []
+    if m:
+        sentences += [f"In {k} of {m} question{'' if m == 1 else 's'}, the source with the largest measured effect on "
+                      "the leader's recommendation rate was not among the sources Claude retrieved most often.",
+                      detectable_sentence(study["n_differs_detectable"], k) if k else
+                      detectable_sentence(study["n_top_detectable"], m)]
+    if tied:
+        sentences.append(tied_sentence(tied))
+    if lacking:
+        sentences.append(f"The remaining {lacking} question{'' if lacking == 1 else 's'} could not be compared for "
+                         "lack of data.")
     return sentences
+
+
+def tied_sentence(n: int) -> str:
+    """Las `n` preguntas que no se comparan porque Claude recuperó todas sus fuentes medidas en las mismas corridas de
+    B0 (R88): la frecuencia no distingue a ninguna."""
+    if n == 1:
+        return ("1 question could not be compared: Claude retrieved all its tested sources with a measured effect in "
+                "the same number of baseline runs, so frequency can't tell them apart.")
+    return (f"{n} questions could not be compared: in each, Claude retrieved all the tested sources with a measured "
+            "effect in the same number of baseline runs, so frequency can't tell them apart.")
 
 
 def detectable_sentence(j: int, m: int) -> str:
