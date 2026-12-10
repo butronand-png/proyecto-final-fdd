@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">{% endblock %}
+{% block title %}{{ product_name }} · {{ exp.query }}{% endblock %}
+{% block head %}{% if report and chart %}
+<script src="/static/vendor/chart.umd.min.js" defer></script>
+<script src="/static/report.js" defer></script>
+{% endif %}{% endblock %}
+{% block content %}
+{% macro rate(r) %}{% if r.n %}{{ r.rate|pct }} <span class="ci">{{ r.lo|pct_interval(r.hi) }}</span>{% else %}no data{% endif %}{% endmacro %}
+<h1>{{ exp.query }}</h1>
+{% if not report %}
+<section class="card">
+  <p>{% if exp.status == "error" %}This experiment stopped before finishing{% else %}This experiment is still running{% endif %} ({{ progress.ok }} of {{ progress.planned }} runs).</p>
+</section>
+{% else %}
+<p class="report-meta">Claude Haiku 5.5 via API · {{ report.n_runs }} runs · {{ report.date }}</p>
+{% if report.mode == "study" %}
+<p class="muted">Study mode: the analyzed brand is {{ brand }}, the brand Claude recommended most in the baseline. “Your rate” on this page means its recommendation rate.</p>
+{% endif %}
+
+<section class="card headline-card">
+  <p class="headline">{{ headline }}</p>
+  {% if report.brand_absent %}<p class="alert warn" role="status">Claude did not recommend {{ brand }} in the baseline runs.</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>Who Claude recommends</h2>
+  <p class="hint">Share of runs in which Claude recommended each brand, with web search (the baseline) and without it, with 95% intervals.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Brand</th><th scope="col">With search</th><th scope="col">Without search</th></tr>
+      </thead>
+      <tbody>
+        {% for b in brands %}
+        <tr><th scope="row">{{ b.name }} <span class="sub">{{ b.roles }}</span></th><td class="num">{{ rate(b.b0) }}</td><td class="num">{{ rate(b.sb) }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>What blocking each source did</h2>
+  <p class="hint">Your recommendation rate with each source blocked, and the effect: that rate minus your baseline rate, in percentage points, with a 95% interval.</p>
+  {% if report.sources %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Source</th><th scope="col">Rate without it</th><th scope="col">Effect</th><th scope="col">Result</th></tr>
+      </thead>
+      <tbody>
+        {% for s in report.sources %}
+        <tr>
+          <th scope="row">{{ s.source }} <span class="sub">{% if s.retrieved_in_b0 %}Retrieved in baseline: #{{ s.freq_rank }}{% else %}not retrieved in baseline{% endif %}</span></th>
+          <td class="num">{% if s.n %}{{ s.rate|pct }}{% else %}no data{% endif %}</td>
+          <td class="num">{% if s.diff is not none %}{{ s.diff|pts }} <span class="ci">{{ s.diff_lo|pts_interval(s.diff_hi) }}</span>{% else %}no data{% endif %}</td>
+          <td class="result"><span class="verdict verdict-{{ label_classes.get(s.label, 'none') }}">{{ s.label }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No source arms were run for this question.</p>
+  {% endif %}
+  {% if placebo_line %}<p>{{ placebo_line }}</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>What holds up the leader</h2>
+  {% if chart %}
+  <p class="hint">Recommendation rate with the k domains Claude retrieved most in the baseline blocked at once (k = 0 is the baseline), with 95% intervals.</p>
+  <div class="chart" id="dose-chart-box" hidden><canvas id="dose-chart" role="img" aria-label="Recommendation rate by number of domains blocked. The table below has the same numbers."></canvas></div>
+  <script type="application/json" id="dose-data">{{ dose|tojson }}</script>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Domains blocked</th>{% for s in dose.series %}<th scope="col">{{ s.label }}</th>{% endfor %}</tr>
+      </thead>
+      <tbody>
+        {% for d in dose.doses %}{% set i = loop.index0 %}
+        <tr><th scope="row">{% if d == 0 %}0 (baseline){% else %}{{ d }}{% endif %}</th>{% for s in dose.series %}<td class="num">{{ rate(s.points[i]) }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <ul class="trend">
+    {% for s in dose.series %}<li>{{ s.label }}: trend <span class="nowrap">{{ s.trend_p|pvalue }}</span>, <span class="nowrap">{{ s.trend_q|pvalue("q") }}</span></li>{% endfor %}
+  </ul>
+  <p class="hint">Trend test across the doses: Cochran–Armitage. The q value adjusts p for testing each brand on the curve.</p>
+  {% else %}
+  <p class="muted">No dose arms were run for this question.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Retrieval frequency and effect</h2>
+  <p>{{ freq_vs_cause }}</p>
+</section>
+
+{% set quality = report.quality %}
+<section class="card">
+  <h2>Measurement quality</h2>
+  <dl class="facts">
+    <dt>Web search</dt><dd>Claude searched in {{ quality.search_rate|pct }} of the runs that had the search tool.</dd>
+    <dt>Leaks</dt><dd>{{ quality.leak_rate_max|pct }} of the runs in the worst arm still retrieved a domain that arm blocked.</dd>
+    <dt>Failed runs</dt><dd>{{ quality.error_rate|pct }}</dd>
+    <dt>Truncated answers</dt><dd>{{ quality.truncated_rate|pct }} of the answers hit the max_tokens limit.</dd>
+    <dt>Cost</dt><dd>{% if exp.engine_mode == "replay" %}Replay mode — no API cost{% else %}{{ "%.2f"|format(quality.cost_usd) }} USD{% endif %}</dd>
+  </dl>
+  {% if quality.alerts %}
+  <ul class="alerts">
+    {% for alert in quality.alerts %}<li class="alert warn">{{ alert }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p>No quality alerts.</p>
+  {% endif %}
+  {% if progress.planned %}<p><a href="/r/{{ exp.public_token }}/runs.csv">Download the runs (CSV)</a></p>{% endif %}
+</section>
+
+{% if report.notes %}
+<section class="card">
+  <h2>Notes</h2>
+  <ul>
+    {% for note in report.notes %}<li>{{ note }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% include "_disclaimers.html" %}
+{% endif %}
+{% endblock %}

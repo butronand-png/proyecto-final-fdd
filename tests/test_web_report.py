@@ -1,0 +1,351 @@
+"""La página del reporte (/r/{token}) y su CSV (/r/{token}/runs.csv).
+
+Como las del admin: httpx con ASGITransport (sin lifespan), el Store real de pruebas (`db`), `MemoryQueue` y
+`MemoryHits`. El reporte es el de la Task 9, `build_report(EXP, scenario(), aliases=AL)`, guardado en un
+experimento con las mismas entradas.
+"""
+from __future__ import annotations
+
+import html
+import json
+import re
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+
+from app.arms import ArmSpec, baseline_arms
+from app.config import Settings
+from app.engine import RunResult
+from app.extract import AliasMap
+from app.pricing import Usage
+from app.queue import MemoryQueue
+from app.report import build_report
+from app.web.main import create_app
+from app.web.security import MemoryHits
+from tests.test_report import EXP, run, scenario
+
+PW = "report page test password"
+NOTICES = (
+    "Measures Claude Haiku 5.5 through the API with web search. It does not measure the Claude apps or other AI "
+    "assistants.",
+    "AI outputs can be wrong, and they change over time.",
+    "These are measured effects, not guarantees. A source with no detectable effect may still matter at a larger "
+    "sample size.",
+)
+# Nombres que ninguna página muestra. El segundo se arma por partes para que tampoco quede escrito en el repo.
+FORBIDDEN = ("quitafuentes", "jen" + "ga")
+HEADLINE = "Your recommendation rate fell from 83% to 13% when g2.com was blocked."
+PLACEBO_LINE = ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
+                "+1 pt (PL:placebo-a.com) and −3 pts (P16).")
+DOSE_DATA = re.compile(r'<script type="application/json" id="dose-data">(.*?)</script>', re.S)
+
+
+def _app(store, tmp_path, **kw):
+    args = dict(_env_file=None, admin_password=PW, product_name="Acme", replay_path=str(tmp_path / "demo.jsonl"))
+    args.update(kw)
+    return create_app(Settings(**args), store=store, queue=MemoryQueue(), hits=MemoryHits())
+
+
+@asynccontextmanager
+async def _client(app):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+async def _experiment(store, exp=EXP, *, status: str = "done", report: dict | None = None,
+                      engine_mode: str = "replay") -> tuple[int, str]:
+    """Un experimento con las entradas de `exp`, en `status`, con `report` guardado si se da."""
+    eid, token = await store.create_experiment(
+        query=exp["query"], brand=exp["brand"], brand_aliases=exp.get("brand_aliases", []),
+        competitors=exp["competitors"], sources=exp["sources"], engine_mode=engine_mode, model=exp["model"],
+        tool_version=exp["tool_version"], est_cost_usd=5.94)
+    if report is not None:
+        await store.save_report(eid, report)
+    if status != "queued":
+        await store.set_status(eid, status)
+    return eid, token
+
+
+async def _done(store, exp=EXP, runs: list[dict] | None = None, **kw) -> tuple[int, str]:
+    """Un experimento terminado con su reporte, calculado con los alias del experimento, como en el pipeline."""
+    aliases = AliasMap.for_experiment(exp["brand"], exp.get("brand_aliases", []), exp["competitors"])
+    report = build_report(exp, scenario() if runs is None else runs, aliases=aliases)
+    return await _experiment(store, exp, report=report, **kw)
+
+
+async def _get(store, tmp_path, path: str, **kw) -> httpx.Response:
+    async with _client(_app(store, tmp_path, **kw)) as c:
+        return await c.get(path)
+
+
+def _rows(page: str) -> list[str]:
+    """El texto de cada fila de tabla de la página: sin etiquetas, con los espacios juntos y sin escapes."""
+    return [html.unescape(" ".join(re.sub(r"<[^>]+>", " ", tr).split()))
+            for tr in re.findall(r"<tr>.*?</tr>", page, re.S)]
+
+
+def _text(page: str) -> str:
+    """El texto de la página sin etiquetas ni escapes, con los espacios juntos."""
+    return html.unescape(" ".join(re.sub(r"<[^>]+>", "", page).split()))
+
+
+def _dose(page: str) -> dict:
+    m = DOSE_DATA.search(page)
+    assert m, "no dose data"
+    return json.loads(m.group(1))
+
+
+def _result() -> RunResult:
+    return RunResult(text="t", results=[{"url": "https://g2.com/a", "domain": "g2.com"}], cited=[],
+                     usage=Usage(10, 5, 1), cost_usd=0.01, stop_reason="end_turn")
+
+
+# --- el reporte ---
+
+@pytest.mark.db
+async def test_report_page_shows_the_report_in_order(store, tmp_path):
+    eid, token = await _done(store)
+    r = await _get(store, tmp_path, f"/r/{token}")  # sin sesión: el token es el secreto
+    assert r.status_code == 200 and r.headers["content-type"] == "text/html; charset=utf-8"
+    page = html.unescape(r.text)
+    assert "<title>Acme · best crm for agencies?</title>" in page
+    assert "Claude Haiku 5.5 via API · 360 runs · 2026-12-12" in page
+    assert '<meta name="robots" content="noindex">' in page and '<meta name="referrer" content="no-referrer">' in page
+    # Las secciones en el orden del brief: encabezado, titular, marcas, fuentes, placebos, dosis, frecuencia
+    # contra causa, calidad y avisos.
+    order = ["<h1>best crm for agencies?</h1>", HEADLINE, "Who Claude recommends", "not retrieved in baseline",
+             PLACEBO_LINE, "What holds up the leader", "g2.com moved your rate the most", "Measurement quality",
+             *NOTICES]
+    positions = [page.find(marker) for marker in order]
+    assert -1 not in positions and positions == sorted(positions), dict(zip(order, positions))
+    assert "Moves your rate" in page
+    assert not any(word in page.lower() for word in FORBIDDEN)
+    assert (await store.get_experiment(eid))["is_public"] is False  # publicar en el estudio no abre ni cierra el enlace
+
+
+@pytest.mark.db
+async def test_brands_table_uses_the_typed_names_and_marks_the_roles(store, tmp_path):
+    exp = {**EXP, "brand": "Monday", "competitors": ["HubSpot|HubSpot CRM"]}
+    _, token = await _done(store, exp)
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    # Ordenadas por la tasa en B0; con búsqueda (B0) y sin búsqueda (SB), con sus intervalos.
+    assert "HubSpot Competitor · Leader 95% [83%, 99%] 90% [70%, 97%]" in rows
+    assert "Monday You 83% [68%, 91%] 10% [3%, 30%]" in rows
+    assert rows.index("HubSpot Competitor · Leader 95% [83%, 99%] 90% [70%, 97%]") < rows.index(
+        "Monday You 83% [68%, 91%] 10% [3%, 30%]")
+
+
+@pytest.mark.db
+async def test_a_brand_listed_among_its_own_competitors_is_only_you(store, tmp_path):
+    # El formulario no lo impide: la marca sale una vez, con el nombre que escribió el usuario y sin "Competitor".
+    _, token = await _done(store, {**EXP, "brand": "Monday", "competitors": ["monday", "HubSpot"]})
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert [row for row in rows if row.lower().startswith("monday")] == ["Monday You 83% [68%, 91%] 10% [3%, 30%]"]
+
+
+@pytest.mark.db
+async def test_a_leader_that_is_not_a_competitor_keeps_its_report_name(store, tmp_path):
+    _, token = await _done(store, {**EXP, "competitors": []})
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "hubspot Leader 95% [83%, 99%] 90% [70%, 97%]" in rows and "monday You 83% [68%, 91%] 10% [3%, 30%]" in rows
+
+
+@pytest.mark.db
+async def test_sources_table_and_placebo_line(store, tmp_path):
+    _, token = await _done(store)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    rows = _rows(page)
+    assert [row for row in rows if row.split()[0].endswith((".com", ".example"))] == [
+        "g2.com Retrieved in baseline: #1 13% −69 pts [−81, −47] pts Moves your rate",
+        "capterra.com Retrieved in baseline: #3 63% −19 pts [−39, +2] pts Possible effect",
+        "reddit.com Retrieved in baseline: #2 80% −3 pts [−22, +15] pts No detectable effect at this sample size",
+        "nobody.example not retrieved in baseline 83% +1 pt [−18, +18] pts No detectable effect at this sample size",
+    ]
+    assert PLACEBO_LINE in html.unescape(page)
+    assert re.search(r'(src|href|action)="(https?:)?//', page) is None  # ni enlaces a las fuentes ni CDN
+
+
+@pytest.mark.db
+async def test_dose_curve_has_its_data_chart_and_table(store, tmp_path):
+    _, token = await _done(store)
+    async with _client(_app(store, tmp_path)) as c:
+        page = (await c.get(f"/r/{token}")).text
+        chart_js = await c.get("/static/vendor/chart.umd.min.js")
+        report_js = await c.get("/static/report.js")
+    dose = _dose(page)
+    assert dose["doses"] == [0, 2, 4, 8, 16]
+    assert [(s["label"], s["role"]) for s in dose["series"]] == [("monday (you)", "client"), ("HubSpot (leader)", "leader")]
+    assert [p["k"] for p in dose["series"][0]["points"]] == [33, 25, 15, 10, 5]
+    assert 'src="/static/vendor/chart.umd.min.js"' in page and 'src="/static/report.js"' in page
+    assert '<canvas id="dose-chart"' in page
+    assert chart_js.status_code == 200 and "Chart.js v4." in chart_js.text[:200]
+    assert report_js.status_code == 200 and "dose-data" in report_js.text
+    # Sin JS también se lee: la tabla de puntos y la p de tendencia de cada serie.
+    rows = _rows(page)
+    assert "0 (baseline) 83% [68%, 91%] 95% [83%, 99%]" in rows
+    assert "16 17% [7%, 34%] 67% [49%, 81%]" in rows
+    text = _text(page)
+    assert "monday (you): trend p < 0.001, q < 0.001" in text and "HubSpot (leader): trend p < 0.001, q < 0.001" in text
+
+
+@pytest.mark.db
+async def test_frequency_against_cause_and_quality(store, tmp_path):
+    _, token = await _done(store)
+    page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert ("g2.com moved your rate the most; it was #1 by how often Claude retrieved it in the baseline. "
+            "Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a Spearman "
+            "correlation of 0.50.") in " ".join(page.split())
+    assert "Replay mode — no API cost" in page and "USD" not in page
+    assert "No quality alerts." in page
+    assert "<h2>Notes</h2>" not in page  # el reporte no trae notas
+
+
+@pytest.mark.db
+async def test_rose_headline_and_the_sections_without_data(store, tmp_path):
+    # Bloquear x.com sube la tasa: 10 de 40 en B0 y 25 de 30 sin x.com. Sin SB, sin dosis y sin placebos.
+    runs = [run("B0", "baseline", i, ["monday"] if i < 10 else [], ["x.com"], dose=0) for i in range(40)]
+    runs += [run("SRC:x.com", "source", i, ["monday"] if i < 25 else [], target="x.com", blocked=["x.com"])
+             for i in range(30)]
+    _, token = await _done(store, {**EXP, "sources": ["x.com"], "competitors": []}, runs)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert "Your recommendation rate rose from 25% to 83% when x.com was blocked." in page
+    assert [row for row in _rows(page) if row.startswith("monday")] == ["monday You · Leader 25% [14%, 40%] no data"]
+    assert "Placebo arms" not in page
+    assert "No dose arms were run for this question." in page
+    assert "dose-data" not in page and "chart.umd.min.js" not in page
+
+
+@pytest.mark.db
+async def test_brand_absent_from_the_baseline(store, tmp_path):
+    _, token = await _done(store, {**EXP, "brand": "Pipedrive"})
+    page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
+    headline = "None of your sources moved your recommendation rate detectably at this sample size."
+    notice = "Claude did not recommend Pipedrive in the baseline runs."  # la marca como se escribió
+    assert headline in page and notice in page and page.index(headline) < page.index(notice)
+    assert "No source moved your rate detectably, so frequency and effect can't be compared yet." in page
+    assert "fell from" not in page
+
+
+@pytest.mark.db
+async def test_a_source_arm_without_ok_runs_shows_no_data(store, tmp_path):
+    runs = scenario()
+    for i in range(3):
+        x = run("SRC:ghost.example", "source", i, [], target="ghost.example", blocked=["ghost.example"])
+        x.update(status="error", results=None, brands=None)
+        runs.append(x)
+    _, token = await _done(store, {**EXP, "sources": [*EXP["sources"], "ghost.example"]}, runs)
+    rows = _rows((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "ghost.example not retrieved in baseline no data no data No detectable effect at this sample size" in rows
+
+
+@pytest.mark.db
+async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
+    # Modo estudio: sin fuentes ni competidores; el pipeline deja como marca la más recomendada en B0.
+    _, token = await _done(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []})
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert ("Study mode: the analyzed brand is hubspot, the brand Claude recommended most in the baseline."
+            in html.unescape(page))
+    assert [row for row in _rows(page) if row.startswith("hubspot")] == ["hubspot Leader 95% [83%, 99%] 90% [70%, 97%]"]
+    assert [s["label"] for s in _dose(page)["series"]] == ["hubspot (leader)"]
+
+
+@pytest.mark.db
+async def test_live_cost_alerts_and_notes(store, tmp_path):
+    runs = scenario()
+    leaky = next(x for x in runs if x["code"] == "SRC:g2.com")
+    leaky["results"] = [{"url": "https://www.g2.com/categories/crm", "domain": "g2.com"}]  # 1 de 30: fuga
+    note = "D16 skipped: only 4 domains retrieved in baseline"
+    _, token = await _done(store, {**EXP, "notes": [note]}, runs, engine_mode="live")
+    page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
+    assert "5.94 USD" in page and "Replay mode" not in page
+    assert "Leak in SRC:g2.com: 3% of runs retrieved a blocked domain" in page and "No quality alerts." not in page
+    assert page.index("Measurement quality") < page.index("<h2>Notes</h2>") < page.index(note) < page.index(NOTICES[0])
+
+
+@pytest.mark.db
+async def test_report_escapes_what_the_user_typed(store, tmp_path):
+    exp = {**EXP, "query": "<script>alert(1)</script> best crm?", "brand": "<b>Monday</b>"}
+    _, token = await _done(store, exp)  # la marca así escrita nunca sale recomendada: brand_absent
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert "<script>alert(1)</script>" not in page and "<b>Monday</b>" not in page
+    assert "<title>Acme · &lt;script&gt;alert(1)&lt;/script&gt; best crm?</title>" in page
+    assert "Claude did not recommend &lt;b&gt;Monday&lt;/b&gt; in the baseline runs." in page
+    assert _dose(page)["series"][0]["label"] == "<b>Monday</b> (you)"  # dentro del JSON, escapado por tojson
+
+
+# --- experimentos sin terminar y enlaces desconocidos ---
+
+@pytest.mark.db
+@pytest.mark.parametrize("status, sentence", [
+    ("queued", "This experiment is still running (1 of 3 runs)."),
+    ("running", "This experiment is still running (1 of 3 runs)."),
+    ("paused_budget", "This experiment is still running (1 of 3 runs)."),
+    ("error", "This experiment stopped before finishing (1 of 3 runs)."),
+])
+async def test_unfinished_experiment_shows_only_its_progress(store, tmp_path, status, sentence):
+    eid, token = await _experiment(store, status=status)
+    await store.ensure_arms(eid, baseline_arms(2, 1))
+    await store.finish_run(f"{eid}|B0|0", _result(), [], 0.0)
+    r = await _get(store, tmp_path, f"/r/{token}")
+    assert r.status_code == 200 and sentence in r.text
+    assert "<title>Acme · best crm for agencies?</title>" in r.text and 'content="noindex"' in r.text
+    for body in ("recommendation rate", "Who Claude recommends", "dose-data", "runs.csv", NOTICES[0]):
+        assert body not in r.text, body
+
+
+@pytest.mark.db
+async def test_an_error_experiment_with_a_saved_report_still_shows_only_its_progress(store, tmp_path):
+    # Cancelado mientras se armaba el reporte: el reporte quedó guardado, pero el experimento no terminó.
+    _, token = await _done(store, status="error")
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    assert "This experiment stopped before finishing (0 of 0 runs)." in page and HEADLINE not in page
+
+
+@pytest.mark.db
+async def test_unknown_token_is_404(store, tmp_path):
+    await _done(store)
+    async with _client(_app(store, tmp_path)) as c:
+        for path in ("/r/not-a-token", "/r/not-a-token/runs.csv", "/r/%00", "/r/a%00b/runs.csv", "/r/" + "x" * 300):
+            r = await c.get(path)
+            assert r.status_code == 404, path
+            assert "Not found." in r.text and 'content="noindex"' in r.text, path
+
+
+@pytest.mark.db
+async def test_done_without_a_report_is_404(store, tmp_path):
+    _, token = await _experiment(store, status="done")
+    assert (await _get(store, tmp_path, f"/r/{token}")).status_code == 404
+
+
+# --- CSV ---
+
+@pytest.mark.db
+async def test_runs_csv_is_the_admin_csv(store, tmp_path):
+    eid, token = await _done(store)
+    src = ArmSpec("SRC:g2.com", "source", ("g2.com", "www.g2.com"), "g2.com", None, True, 1)
+    await store.ensure_arms(eid, [*baseline_arms(2, 1), src])
+    await store.finish_run(f"{eid}|B0|0", _result(), [{"brand": "monday", "label": "recommended", "rank": 1}], 0.0)
+    await store.fail_run(f"{eid}|B0|1", "boom", 0.002)
+    async with _client(_app(store, tmp_path)) as c:
+        page = (await c.get(f"/r/{token}")).text
+        client_csv = await c.get(f"/r/{token}/runs.csv")
+        login = await c.get("/admin/login")
+        csrf = re.search(r'name="csrf" value="([^"]+)"', login.text).group(1)
+        assert (await c.post("/admin/login", data={"password": PW, "csrf": csrf})).status_code == 303
+        admin_csv = await c.get(f"/admin/experiments/{eid}/runs.csv")
+    assert f'href="/r/{token}/runs.csv"' in page
+    assert client_csv.status_code == 200 and admin_csv.status_code == 200
+    assert client_csv.content == admin_csv.content and len(client_csv.text.splitlines()) == 5
+    assert client_csv.headers["content-type"] == "text/csv; charset=utf-8"
+    assert client_csv.headers["content-disposition"] == 'attachment; filename="runs.csv"'
+
+
+@pytest.mark.db
+async def test_an_imported_report_has_no_runs_csv(store, tmp_path):
+    _, token = await _done(store)  # sin corridas, como un reporte importado (R39)
+    async with _client(_app(store, tmp_path)) as c:
+        page = (await c.get(f"/r/{token}")).text
+        r = await c.get(f"/r/{token}/runs.csv")
+    assert HEADLINE in page and "runs.csv" not in page
+    assert r.status_code == 404 and "Not found." in r.text

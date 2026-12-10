@@ -2,8 +2,8 @@
 
 `create_app` recibe el Store, la cola y el contador de intentos ya hechos (las pruebas los inyectan). Lo que
 no viene inyectado lo abre el lifespan: el Store de Postgres y un pool de arq en Redis, que también lleva el
-contador de intentos por IP. Las rutas viven en un módulo por área (el admin en `app.web.admin`) y comparten
-los ayudantes de `app.web.common`.
+contador de intentos por IP. Las rutas viven en un módulo por área (el admin en `app.web.admin`, el reporte del
+cliente en `app.web.report`) y comparten los ayudantes de `app.web.common`.
 """
 from __future__ import annotations
 
@@ -24,9 +24,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import Settings, get_settings
 from app.queue import ArqQueue, Queue
+from app.report import pct
 from app.store import Store
 from app.web.admin import admin_router, auth_router
 from app.web.common import render
+from app.web.formatting import pct_interval, pts, pts_interval, pvalue
+from app.web.report import report_router
 from app.web.security import Hits, MemoryHits, RedisHits, csrf_token
 
 WEB_DIR = Path(__file__).parent
@@ -87,6 +90,9 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
                                                        autoescape=True))
     templates.env.globals.update(product_name=settings.product_name, csrf_token=csrf_token,
                                  status_labels=STATUS_LABELS)
+    # Los formatos de las cifras (R52), los mismos en el reporte, la metodología y el estudio.
+    templates.env.filters.update(pct=pct, pts=pts, pts_interval=pts_interval, pct_interval=pct_interval,
+                                 pvalue=pvalue)
     app.state.templates = templates
 
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key,
@@ -101,4 +107,5 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
 
     app.include_router(auth_router)
     app.include_router(admin_router)
+    app.include_router(report_router)
     return app
