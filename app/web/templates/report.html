@@ -108,7 +108,7 @@
   <h2>Measurement quality</h2>
   <dl class="facts">
     <dt>Web search</dt><dd>Claude searched in {{ quality.search_rate|pct }} of the runs that had the search tool.</dd>
-    <dt>Leaks</dt><dd>{{ quality.leak_rate_max|pct }} of the runs in the worst arm still retrieved a domain that arm blocked.</dd>
+    <dt>Leaks</dt><dd>{{ quality.leak_rate_max|pct }} of the runs in the worst arm still retrieved a domain or page that arm blocked.</dd>
     <dt>Failed runs</dt><dd>{{ quality.error_rate|pct }}</dd>
     <dt>Truncated answers</dt><dd>{{ quality.truncated_rate|pct }} of the answers hit the max_tokens limit.</dd>
     <dt>Cost</dt><dd>{% if exp.engine_mode == "replay" %}Replay mode — no API cost{% else %}{{ "%.2f"|format(quality.cost_usd) }} USD{% endif %}</dd>

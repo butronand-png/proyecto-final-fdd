@@ -597,7 +597,10 @@ async def test_live_cost_alerts_and_notes(store, tmp_path):
     _, token = await _done(store, {**EXP, "notes": [note]}, runs, engine_mode="live")
     page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
     assert "5.94 USD" in page and "Replay mode" not in page
-    assert "Leak in SRC:g2.com: 3% of runs retrieved a blocked domain" in page and "No quality alerts." not in page
+    # S10 (b): una fuente puede ser una página, así que la fuga es "a domain or page that arm blocked".
+    assert ("Leak in SRC:g2.com: 3% of runs retrieved a domain or page that arm blocked" in page
+            and "No quality alerts." not in page)
+    assert "3% of the runs in the worst arm still retrieved a domain or page that arm blocked." in page
     assert page.index("Measurement quality") < page.index("<h2>Notes</h2>") < page.index(note) < page.index(NOTICES[0])
 
 

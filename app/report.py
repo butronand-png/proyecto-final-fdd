@@ -251,7 +251,7 @@ def _quality(arms: dict[str, list[dict]], runs: list[dict]) -> dict:
     leaks = {code: _leak_rate(rs) for code, rs in arms.items() if any(r.get("blocked") for r in rs)}
     n_err = sum(1 for r in runs if r.get("status") == "error")
     truncated = sum(1 for r in ok if r.get("stop_reason") == "max_tokens") / len(ok) if ok else 0.0
-    alerts = [f"Leak in {code}: {pct(rate)} of runs retrieved a blocked domain"
+    alerts = [f"Leak in {code}: {pct(rate)} of runs retrieved a domain or page that arm blocked"
               for code, rate in leaks.items() if rate > LEAK_ALERT]
     for code, rs in arms.items():  # un brazo con menos de la mitad de corridas ok pesa poco en el reporte
         k = len(_ok(rs))
