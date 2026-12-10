@@ -1,3 +1,10 @@
+# Rotate every service's logs: without a limit the json-file logs grow until the disk fills.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     image: postgres:16-alpine
@@ -15,14 +22,20 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     mem_limit: 512m
+    restart: unless-stopped
+    logging: *logging
 
   redis:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6379:6379"
     mem_limit: 128m
+    restart: unless-stopped
+    logging: *logging
 
   web:
+    # No `command:` here. The Dockerfile's CMD carries --no-access-log and --ws none, so no client IP reaches the
+    # logs; a command would silently drop both flags (tests/test_deploy.py checks it).
     build: .
     env_file:
       - path: .env
@@ -31,12 +44,19 @@ services:
       DATABASE_URL: postgresql://app:app@db:5432/app
       REDIS_URL: redis://redis:6379/0
       ENGINE_MODE: ${ENGINE_MODE:-replay}
+      # Behind Caddy every request comes from Caddy's address, so the per-IP limits on login and on the waitlist
+      # would share one counter. With "*", uvicorn takes the client from X-Forwarded-For instead. That is safe
+      # because only Caddy (inside this network) and 127.0.0.1 reach this port, and Caddy replaces any
+      # X-Forwarded-For a client sends. Revisit it before publishing the port or putting a CDN in front.
+      FORWARDED_ALLOW_IPS: "*"
     depends_on:
       db:
         condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
     mem_limit: 512m
+    restart: unless-stopped
+    logging: *logging
 
   worker:
     build: .
@@ -54,6 +74,31 @@ services:
       redis:
         condition: service_started
     mem_limit: 512m
+    restart: unless-stopped
+    logging: *logging
+
+  # HTTPS in production: docker compose --profile prod up -d --build. Caddy gets the certificate for DOMAIN by itself.
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["prod"]
+    environment:
+      # Compose interpolates every service, even one whose profile is off, so making DOMAIN required here would
+      # break `docker compose up` in development. Without DOMAIN in .env, Caddy serves only localhost.
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+    restart: unless-stopped
+    logging: *logging
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:

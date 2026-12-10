@@ -1,0 +1,27 @@
+# Caddy in front of the app, only with the prod profile (docker compose --profile prod up -d --build).
+# It gets and renews the HTTPS certificate for DOMAIN by itself and redirects HTTP to HTTPS.
+#
+# No trusted_proxies: by default Caddy replaces any X-Forwarded-For a client sends with the client's real address.
+# That is what makes FORWARDED_ALLOW_IPS="*" in the web service safe (uvicorn takes the leftmost entry). Adding
+# trusted_proxies, or a CDN in front, needs FORWARDED_ALLOW_IPS revisited first.
+
+{$DOMAIN} {
+	encode gzip
+
+	# FastAPI reads a form body before it checks the session, and the web container has 512 MB. Every real form
+	# is a few KB.
+	request_body {
+		max_size 1MB
+	}
+
+	# Only frame-ancestors in the CSP: other directives can't be checked without a browser against the live site.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Content-Security-Policy "frame-ancestors 'none'"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy web:8000
+}
