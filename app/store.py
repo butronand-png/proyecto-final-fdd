@@ -23,6 +23,13 @@ from app.engine import RunResult
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
+CANCELLED = "Cancelled by admin"  # el `error` que deja el botón Cancel del admin (R51)
+
+
+def is_cancelled(exp: dict) -> bool:
+    """True si el admin lo canceló: el worker no lo corre y el pipeline se detiene al terminar la pasada."""
+    return exp["status"] == "error" and exp.get("error") == CANCELLED
+
 _EXPERIMENT_COLS = """id, public_token, query, brand, brand_aliases, competitors, sources, notes,
     status, phase, engine_mode, model, tool_version, est_cost_usd::float8 AS est_cost_usd,
     is_public, report, error, created_at, finished_at"""
@@ -174,6 +181,12 @@ class Store:
                WHERE id = %(id)s""",
             {"id": id, "status": status, "phase": phase, "error": error},
         )
+
+    async def requeue(self, id: int) -> None:
+        """Lo deja `queued` para reanudarlo: borra `error` y `finished_at` (set_status no puede, por el COALESCE)
+        y conserva la fase."""
+        await self._execute(
+            "UPDATE experiment SET status = 'queued', error = NULL, finished_at = NULL WHERE id = %s", (id,))
 
     async def set_brand(self, id: int, brand: str | None) -> None:
         await self._execute("UPDATE experiment SET brand = %s WHERE id = %s", (brand, id))

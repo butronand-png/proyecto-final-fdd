@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block title %}Admin login · {{ product_name }}{% endblock %}
+{% block home %}/admin{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Admin</h1>
+  {% if error %}<p class="alert error" role="alert">{{ error }}</p>{% endif %}
+  {% if not login_enabled %}
+  <p class="alert warn">Admin login is disabled: set ADMIN_PASSWORD in the environment.</p>
+  {% endif %}
+  <form method="post" action="/admin/login">
+    <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    </div>
+    <button type="submit">Log in</button>
+  </form>
+</section>
+{% endblock %}

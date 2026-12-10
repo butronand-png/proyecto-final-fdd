@@ -53,6 +53,27 @@ def usage_cost(u: Usage) -> float:
     return u.input_tokens * p_in + u.output_tokens * p_out + u.searches * PRICE_SEARCH
 
 
+def _n_intervention_arms(n_sources: int, *, n_doses: int, n_placebos: int, p16: bool, study_top: int) -> int:
+    """Brazos de intervención: uno por fuente (`study_top` en modo estudio), las dosis, los PL y P16."""
+    return (n_sources or study_top) + n_doses + n_placebos + (1 if p16 else 0)
+
+
+def estimate_experiment_runs(
+    n_sources: int,
+    *,
+    n_b0: int = 60,
+    n_sb: int = 20,
+    n_arm: int = 30,
+    n_doses: int = 4,
+    n_placebos: int = 2,
+    p16: bool = True,
+    study_top: int = 5,
+) -> int:
+    """Corridas planeadas: B0, SB y `n_arm` por brazo de intervención. Modo estudio con `n_sources == 0`."""
+    arms = _n_intervention_arms(n_sources, n_doses=n_doses, n_placebos=n_placebos, p16=p16, study_top=study_top)
+    return n_b0 + n_sb + arms * n_arm
+
+
 def estimate_experiment_cost(
     n_sources: int,
     *,
@@ -65,7 +86,6 @@ def estimate_experiment_cost(
     study_top: int = 5,
 ) -> float:
     """Estimación previa del costo. Con `n_sources == 0` (modo estudio) se usan `study_top` fuentes."""
-    sources = n_sources or study_top
-    arms = sources + n_doses + n_placebos + (1 if p16 else 0)
+    arms = _n_intervention_arms(n_sources, n_doses=n_doses, n_placebos=n_placebos, p16=p16, study_top=study_top)
     with_search = n_b0 + arms * n_arm
     return with_search * COST_RUN_SEARCH + n_sb * COST_RUN_NO_SEARCH

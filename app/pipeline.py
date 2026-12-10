@@ -18,6 +18,7 @@ from app.engine import ReplayMiss, RunRequest
 from app.extract import AliasMap
 from app.pricing import COST_RUN_SEARCH
 from app.report import build_report, leader_brand
+from app.store import is_cancelled
 
 log = logging.getLogger(__name__)
 
@@ -131,6 +132,9 @@ async def _run_phase(exp_id: int, phase: str, kinds: tuple[str, ...], *, exp: di
     for salt in (phase, f"{phase}:retry"):
         await _pass(exp_id, salt, kinds, exp=exp, store=store, engine=engine, extractor=extractor,
                     limiter=limiter, settings=settings, budget=budget, charges=charges)
+        # Lo canceló el admin a media pasada (R51): no se lanza nada más ni se pisa su mensaje.
+        if is_cancelled(await store.get_experiment(exp_id)):
+            return ERROR
         if budget.paused:
             await store.set_status(exp_id, "paused_budget")
             return PAUSED

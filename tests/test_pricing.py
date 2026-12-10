@@ -1,6 +1,7 @@
 import pytest
 
-from app.pricing import Usage, estimate_experiment_cost, usage_cost, usage_from_sdk
+from app.pricing import (COST_RUN_NO_SEARCH, COST_RUN_SEARCH, Usage, estimate_experiment_cost,
+                         estimate_experiment_runs, usage_cost, usage_from_sdk)
 from tests.fakes import B
 
 
@@ -12,6 +13,23 @@ def test_usage_cost_short_and_long_prompt():
 def test_estimate_experiment_cost():
     assert estimate_experiment_cost(10) == pytest.approx(9.417)  # 570 con búsqueda + 20 SB
     assert estimate_experiment_cost(0) == pytest.approx(6.942)  # modo estudio: top 5
+
+
+def test_estimate_experiment_runs():
+    assert estimate_experiment_runs(10) == 590  # 60 B0 + 20 SB + 17 brazos de 30 (diseño 19.3)
+    assert estimate_experiment_runs(0) == 440  # modo estudio: los 5 dominios más recuperados en B0
+    assert estimate_experiment_runs(2, n_b0=6, n_sb=2, n_arm=3, n_doses=1, n_placebos=0, p16=False) == 6 + 2 + 3 * 3
+
+
+@pytest.mark.parametrize("kw", [{}, {"n_b0": 6, "n_sb": 2, "n_arm": 3}, {"n_doses": 2, "n_placebos": 1, "p16": False},
+                                {"study_top": 3}])
+@pytest.mark.parametrize("n_sources", [0, 1, 10])
+def test_cost_and_runs_count_the_same_arms(n_sources, kw):
+    """El costo cobra con búsqueda todas las corridas menos las de SB: mismos brazos que el conteo."""
+    n_sb = kw.get("n_sb", 20)
+    with_search = estimate_experiment_runs(n_sources, **kw) - n_sb
+    assert estimate_experiment_cost(n_sources, **kw) == pytest.approx(
+        with_search * COST_RUN_SEARCH + n_sb * COST_RUN_NO_SEARCH)
 
 
 def test_usage_adds():

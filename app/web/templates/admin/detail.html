@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block title %}Experiment {{ exp.id }} · {{ product_name }}{% endblock %}
+{% block head %}<script src="/static/vendor/htmx.min.js" defer></script>{% endblock %}
+{% block home %}/admin{% endblock %}
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+{% block content %}
+<p class="breadcrumb"><a href="/admin">Experiments</a> / #{{ exp.id }}</p>
+<h1>{{ exp.query }}</h1>
+{% if notice %}<p class="alert error" role="alert">{{ notice }}</p>{% endif %}
+{% include "admin/_progress.html" %}
+<section class="card">
+  <h2>Inputs</h2>
+  <dl class="facts">
+    <dt>Brand</dt><dd>{{ exp.brand or "—" }}</dd>
+    <dt>Brand aliases</dt><dd>{{ exp.brand_aliases | join(", ") or "—" }}</dd>
+    <dt>Competitors</dt><dd>{{ exp.competitors | join(", ") or "—" }}</dd>
+    <dt>Sources</dt>
+    <dd>{% if exp.sources %}{{ exp.sources | join(", ") }}{% else %}None: the 5 domains Claude retrieves most in the baseline{% endif %}</dd>
+    <dt>Engine</dt><dd>{{ exp.engine_mode }} · {{ exp.model }} · {{ exp.tool_version }}</dd>
+    {% if exp.est_cost_usd is not none %}<dt>Estimated cost</dt><dd>{{ "%.2f"|format(exp.est_cost_usd) }} USD</dd>{% endif %}
+    <dt>Created</dt><dd>{{ exp.created_at.strftime("%Y-%m-%d %H:%M %Z") }}</dd>
+  </dl>
+</section>
+<section class="card">
+  <h2>Report</h2>
+  <p>Client link: <a href="/r/{{ exp.public_token }}">/r/{{ exp.public_token }}</a></p>
+  <p>Public study: {{ "listed" if exp.is_public else "not listed" }}. Only done experiments appear in the study.</p>
+  <form method="post" action="/admin/experiments/{{ exp.id }}/publish">
+    <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+    <button type="submit" class="secondary">{{ "Remove from the study" if exp.is_public else "List in the study" }}</button>
+  </form>
+</section>
+{% if exp.notes %}
+<section class="card">
+  <h2>Notes</h2>
+  <ul>{% for note in exp.notes %}<li>{{ note }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% endblock %}

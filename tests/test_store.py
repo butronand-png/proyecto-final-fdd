@@ -154,3 +154,11 @@ async def test_apply_schema_concurrent_from_two_stores(store):
         assert await store.list_experiments() == []
     finally:
         await other.close()
+
+async def test_requeue_clears_error_and_finished_at_and_keeps_phase(store, exp):
+    await store.set_status(exp, "error", phase="interventions", error="12 of 300 failed runs in interventions")
+    assert (await store.get_experiment(exp))["finished_at"] is not None
+    await store.requeue(exp)
+    e = await store.get_experiment(exp)
+    assert (e["status"], e["phase"], e["error"], e["finished_at"]) == ("queued", "interventions", None, None)
+    assert exp in await store.resumable_experiment_ids()

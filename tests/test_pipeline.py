@@ -8,6 +8,7 @@ from app.extract import BrandLabel
 from app.limiter import NoopLimiter
 from app.pipeline import run_experiment
 from app.pricing import Usage
+from app.store import CANCELLED
 pytestmark = pytest.mark.db
 
 class ScriptedEngine:
@@ -66,6 +67,27 @@ async def test_study_mode_picks_leader(store):
     await run_experiment(eid, store=store, engine=eng, extractor=NeverExtractor(), limiter=NoopLimiter(), settings=S())
     e = await store.get_experiment(eid)
     assert e["brand"] == "hubspot" and e["report"]["mode"] == "study"
+
+# R51: si el admin cancela a media fase, la pasada en curso termina y no se lanza nada más. Ni el tope de gasto
+# (paused_budget) ni la regla del 20 % pisan el mensaje, y las intervenciones no se crean.
+@pytest.mark.parametrize("cap", [100.0, 0.05])
+async def test_admin_cancel_stops_the_experiment_when_the_pass_ends(store, cap):
+    eid = await _new(store)
+
+    class CancellingEngine(ScriptedEngine):
+        async def run(self, req):
+            if not self.calls:
+                await store.set_status(eid, "error", error=CANCELLED)
+            return await super().run(req)
+
+    eng = CancellingEngine(_brands, fail_codes={"SB"})
+    kw = dict(store=store, engine=eng, extractor=NeverExtractor(), limiter=NoopLimiter())
+    assert await run_experiment(eid, settings=S(max_experiment_usd=cap), **kw) == "error"
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["error"]) == ("error", CANCELLED)
+    assert {code for code, _ in eng.calls} <= {"B0", "SB"}
+    assert (await store.progress(eid))["planned"] == 14  # 10 B0 + 4 SB: sin intervenciones
+    assert sum(1 for code, _ in eng.calls if code == "SB") <= 4  # sin la pasada de reintento
 
 async def test_too_many_failures_mark_error(store):
     eid = await _new(store, sources=("g2.com", "reddit.com", "capterra.com"))

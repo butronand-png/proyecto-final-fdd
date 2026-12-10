@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 import app.worker as w
+from app.store import CANCELLED
 
 
 class LockStore:
@@ -63,6 +64,21 @@ async def test_job_does_not_flag_a_finished_experiment_with_another_mode(calls):
     store = LockStore(True, exp={"id": 7, "status": "done", "engine_mode": "replay"})
     assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done"
     assert calls == [7] and store.statuses == []  # run_experiment lo trata (devuelve sin repetir)
+
+
+# `docker compose stop worker` corta el trabajo y arq lo deja en la cola para correrlo otra vez al arrancar.
+# Si el admin lo canceló entre tanto (R51), el worker no lo reanuda ni cambia su mensaje (ni por otro modo).
+@pytest.mark.parametrize("mode", ["live", "replay"])
+async def test_job_skips_an_experiment_cancelled_by_the_admin(calls, mode):
+    store = LockStore(True, exp={"id": 7, "status": "error", "error": CANCELLED, "engine_mode": "live"})
+    assert await w.experiment_job(_ctx(store, mode=mode), 7) == "cancelled"
+    assert calls == [] and store.statuses == []
+
+
+async def test_job_still_runs_an_experiment_with_another_error(calls):
+    store = LockStore(True, exp={"id": 7, "status": "error", "error": "3 of 10 failed runs in baseline",
+                                 "engine_mode": "live"})
+    assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done" and calls == [7]
 
 
 def test_worker_settings_values():

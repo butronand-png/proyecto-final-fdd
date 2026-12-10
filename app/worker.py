@@ -8,7 +8,7 @@ from app.engine import make_engine
 from app.extract import make_extractor
 from app.limiter import RedisWindowLimiter
 from app.pipeline import run_experiment
-from app.store import Store
+from app.store import Store, is_cancelled
 
 
 async def startup(ctx: dict) -> None:
@@ -44,6 +44,10 @@ async def experiment_job(ctx: dict, exp_id: int) -> str:
         exp = await store.get_experiment(exp_id)
         if exp is None:
             return "missing"
+        # `docker compose stop worker` corta el trabajo y arq lo deja en la cola para correrlo al arrancar. Si el
+        # admin lo canceló entre tanto (R51), no se corre: sigue en error hasta que alguien lo reanude.
+        if is_cancelled(exp):
+            return "cancelled"
         # Un experimento sin terminar creado con otro motor (p. ej. una prueba en replay) no se reanuda aquí:
         # un worker en vivo lo correría, y lo pagaría, con las llamadas de otro modo. run_experiment reanuda
         # todo estado distinto de done (paused_budget y error incluidos), así que la guarda los cubre todos.

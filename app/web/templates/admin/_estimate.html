@@ -1,0 +1,12 @@
+{% if estimate_error %}
+<p class="estimate-error" role="alert">{{ estimate_error }}</p>
+{% elif estimate %}
+<p><strong>{{ estimate.runs }} runs</strong>{% if estimate.study %} (study mode: the 5 domains Claude retrieves most in the baseline become the source arms){% endif %}. Estimated cost: <strong>{{ "%.2f"|format(estimate.cost_usd) }} USD</strong>.</p>
+{% if engine_mode == "replay" %}
+<p>Replay mode — no API cost.</p>
+{% else %}
+<p class="estimate-warn">Live mode: launching spends real money on the Claude API, up to {{ "%.2f"|format(max_experiment_usd) }} USD per experiment.</p>
+{% endif %}
+{% else %}
+<p class="muted">The number of runs and the estimated cost appear here as you fill in the form.</p>
+{% endif %}

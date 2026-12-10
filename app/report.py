@@ -2,9 +2,12 @@
 
 `build_report` es una función pura: recibe la fila del experimento y todas sus corridas
 (`Store.runs`) y devuelve un dict serializable a JSONB (solo `float`/`int`/`str`/`bool`/`None`,
-sin NaN).
+sin NaN). `runs_csv` da las mismas corridas como CSV, una fila por corrida, con las mismas reglas
+de recomendación y de fuga que el reporte.
 """
 
+import csv
+import io
 import math
 
 from app.arms import domain_frequency
@@ -64,12 +67,16 @@ def _by_code(runs: list[dict]) -> dict[str, list[dict]]:
     return arms
 
 
+def _leaked(run: dict) -> bool:
+    """True si algún resultado de la corrida cae dentro de lo que bloquea su brazo."""
+    return any(is_blocked(x["url"], run.get("blocked") or []) for x in run.get("results") or [])
+
+
 def _leak_rate(arm_runs: list[dict]) -> float:
     ok = _ok(arm_runs)
     if not ok:
         return 0.0
-    leaked = sum(1 for r in ok if any(is_blocked(x["url"], r.get("blocked") or []) for x in r.get("results") or []))
-    return leaked / len(ok)
+    return sum(1 for r in ok if _leaked(r)) / len(ok)
 
 
 def leader_brand(b0_ok_runs: list[dict], aliases: AliasMap) -> str | None:
@@ -219,3 +226,35 @@ def build_report(exp: dict, runs: list[dict], *, aliases: AliasMap) -> dict:
         "freq_vs_causal": _freq_vs_causal(sources),
         "quality": _quality(arms, runs),
     }
+
+
+RUNS_CSV_COLUMNS = ("key", "arm", "kind", "idx", "status", "recommended", "n_results", "leak", "searches",
+                    "stop_reason", "cost_usd")
+
+
+def runs_csv(exp: dict, runs: list[dict]) -> str:
+    """CSV de las corridas (`Store.runs`), una fila por corrida, para el admin y el enlace del cliente.
+
+    `recommended` (1/0) dice si la corrida recomienda la marca analizada (forma canónica, con los alias del
+    experimento) y `leak` (1/0) si algún resultado cae en lo que bloquea su brazo. Ambos, y `n_results`, van
+    vacíos en corridas que no están ok; `recommended` también mientras el experimento no tiene marca (modo
+    estudio antes de terminar B0).
+    """
+    brand = exp.get("brand")
+    aliases = AliasMap.for_experiment(brand, exp.get("brand_aliases") or [], exp.get("competitors") or [])
+    target = aliases.canonical(brand) if brand else None
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(RUNS_CSV_COLUMNS)
+    for r in runs:
+        ok = r["status"] == "ok"
+        writer.writerow([
+            r["key"], r["code"], r["kind"], r["idx"], r["status"],
+            int(target in _recommended(r, aliases)) if ok and target else "",
+            len(r.get("results") or []) if ok else "",
+            int(_leaked(r)) if ok else "",
+            "" if r.get("searches") is None else r["searches"],
+            r.get("stop_reason") or "",
+            f"{r['cost_usd']:.6f}",
+        ])
+    return out.getvalue()

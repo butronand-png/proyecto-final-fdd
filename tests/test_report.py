@@ -1,15 +1,18 @@
+import csv
+import io
 import json
 from datetime import datetime, timezone
 
 import pytest
 
 from app.extract import AliasMap
-from app.report import LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, _label, build_report, leader_brand, pct
+from app.report import (LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, RUNS_CSV_COLUMNS, _label, build_report, leader_brand,
+                        pct, runs_csv)
 
 
 def run(code, kind, i, brands, domains=(), target=None, dose=None, search=True, stop="end_turn", blocked=()):
-    return {"key": f"1|{code}|{i}", "status": "ok", "code": code, "kind": kind, "target": target, "dose": dose,
-            "search": search, "blocked": list(blocked), "text": "t", "cited": [],
+    return {"key": f"1|{code}|{i}", "idx": i, "status": "ok", "code": code, "kind": kind, "target": target,
+            "dose": dose, "search": search, "blocked": list(blocked), "text": "t", "cited": [],
             "results": [{"url": f"https://{d}/x", "domain": d} for d in domains],
             "brands": [{"brand": b, "label": "recommended", "rank": j + 1} for j, b in enumerate(brands)],
             "searches": 1 if search else 0, "stop_reason": stop, "cost_usd": 0.0165}
@@ -204,3 +207,53 @@ def test_alert_for_arm_with_fewer_than_half_ok_runs():
     alerts = build_report(exp, rs, aliases=AL)["quality"]["alerts"]
     assert "Only 1 of 4 runs succeeded in SRC:ghost.example" in alerts
     assert not any("half.example" in a for a in alerts)
+
+
+# --- CSV de corridas ---
+
+def _csv_rows(exp, runs):
+    return list(csv.reader(io.StringIO(runs_csv(exp, runs))))
+
+
+def test_runs_csv_flags_recommendation_and_leaks_per_run():
+    exp = {**EXP, "brand": "Monday", "brand_aliases": ["Monday CRM"]}
+    failed = run("SRC:g2.com", "source", 1, [], target="g2.com", blocked=["g2.com", "www.g2.com"])
+    failed.update(status="error", results=None, brands=None, searches=None, stop_reason=None, cost_usd=0.0012)
+    pending = run("SRC:g2.com", "source", 2, [], target="g2.com", blocked=["g2.com", "www.g2.com"])
+    pending.update(status="pending", results=None, brands=None, searches=None, stop_reason=None, cost_usd=0.0)
+    runs = [
+        run("B0", "baseline", 0, ["Monday CRM", "hubspot"], ["g2.com", "reddit.com"], dose=0),  # alias de la marca
+        run("B0", "baseline", 1, ["hubspot"], dose=0),
+        run("SRC:g2.com", "source", 0, [], ["www.g2.com", "capterra.com"], target="g2.com",
+            blocked=["g2.com", "www.g2.com"], stop="max_tokens"),  # fuga: www.g2.com estaba bloqueado
+        failed,
+        pending,
+    ]
+    rows = _csv_rows(exp, runs)
+    assert ",".join(rows[0]) == "key,arm,kind,idx,status,recommended,n_results,leak,searches,stop_reason,cost_usd"
+    assert tuple(rows[0]) == RUNS_CSV_COLUMNS
+    assert rows[1:] == [
+        ["1|B0|0", "B0", "baseline", "0", "ok", "1", "2", "0", "1", "end_turn", "0.016500"],
+        ["1|B0|1", "B0", "baseline", "1", "ok", "0", "0", "0", "1", "end_turn", "0.016500"],
+        ["1|SRC:g2.com|0", "SRC:g2.com", "source", "0", "ok", "0", "2", "1", "1", "max_tokens", "0.016500"],
+        ["1|SRC:g2.com|1", "SRC:g2.com", "source", "1", "error", "", "", "", "", "", "0.001200"],
+        ["1|SRC:g2.com|2", "SRC:g2.com", "source", "2", "pending", "", "", "", "", "", "0.000000"],
+    ]
+
+
+def test_runs_csv_compares_the_canonical_brand_and_counts_only_the_label_recommended():
+    exp = {**EXP, "brand": "HubSpot", "brand_aliases": [], "competitors": ["Monday|monday.com"]}
+    r = run("B0", "baseline", 0, ["HubSpot CRM"], dose=0)
+    conditional = run("B0", "baseline", 1, [], dose=0)
+    conditional["brands"] = [{"brand": "hubspot", "label": "conditional", "rank": 1}]
+    assert [row[5] for row in _csv_rows(exp, [r, conditional])[1:]] == ["1", "0"]
+
+
+def test_runs_csv_leaves_recommended_empty_while_the_study_has_no_brand():
+    exp = {**EXP, "brand": None, "brand_aliases": [], "sources": []}  # modo estudio antes de terminar B0
+    rows = _csv_rows(exp, [run("B0", "baseline", 0, ["hubspot"], ["g2.com"], dose=0)])
+    assert rows[1][5:8] == ["", "1", "0"]
+
+
+def test_runs_csv_with_no_runs_is_only_the_header():
+    assert runs_csv(EXP, []) == ",".join(RUNS_CSV_COLUMNS) + "\r\n"

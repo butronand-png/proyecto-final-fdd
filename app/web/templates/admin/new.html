@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block title %}New experiment · {{ product_name }}{% endblock %}
+{% block head %}<script src="/static/vendor/htmx.min.js" defer></script>{% endblock %}
+{% block home %}/admin{% endblock %}
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>New experiment</h1>
+  {% if demo_available %}<a class="button secondary" href="/admin/new?demo=1">Load demo inputs</a>{% endif %}
+</div>
+{% if engine_mode == "replay" %}
+<p class="muted">Replay mode: runs come from the recorded answers, not from the API.</p>
+{% else %}
+<p class="alert warn">Live mode: every run calls the Claude API and costs money.</p>
+{% endif %}
+{% if error %}<p class="alert error" role="alert">{{ error }}</p>{% endif %}
+<form id="new-experiment" method="post" action="/admin/experiments" class="card">
+  <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+  <div class="field">
+    <label for="query">Question</label>
+    <textarea id="query" name="query" rows="2" maxlength="300" required>{{ form.query }}</textarea>
+    <p class="hint">The buying question, as a customer would ask Claude. 5 to 300 characters.</p>
+  </div>
+  <div class="field">
+    <label for="brand">Brand</label>
+    <input id="brand" name="brand" type="text" maxlength="80" value="{{ form.brand }}">
+    <p class="hint">Optional. Leave the brand and the sources empty for study mode: the brand Claude recommends most in the baseline is analyzed.</p>
+  </div>
+  <div class="field">
+    <label for="aliases">Brand aliases</label>
+    <input id="aliases" name="aliases" type="text" value="{{ form.aliases }}">
+    <p class="hint">Other names for the brand, comma-separated.</p>
+  </div>
+  <div class="field">
+    <label for="competitors">Competitors</label>
+    <textarea id="competitors" name="competitors" rows="3">{{ form.competitors }}</textarea>
+    <p class="hint">One per line or comma-separated. Add aliases after a vertical bar: Name|alias|alias.</p>
+  </div>
+  <div class="field">
+    <label for="sources">Sources</label>
+    <textarea id="sources" name="sources" rows="5">{{ form.sources }}</textarea>
+    <p class="hint">Domains or URLs the brand invests in. One per line or comma-separated; up to 10. Sources need a brand. Leave empty to block the 5 domains Claude retrieves most in the baseline.</p>
+  </div>
+  <div id="estimate" class="estimate" aria-live="polite"
+       hx-post="/admin/estimate" hx-trigger="input delay:500ms from:#new-experiment" hx-include="#new-experiment">
+    {% include "admin/_estimate.html" %}
+  </div>
+  <button type="submit">Launch experiment</button>
+</form>
+{% endblock %}

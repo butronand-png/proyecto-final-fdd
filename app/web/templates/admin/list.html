@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block title %}Experiments · {{ product_name }}{% endblock %}
+{% block home %}/admin{% endblock %}
+{% block nav %}{% include "admin/_nav.html" %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Experiments</h1>
+  <a class="button" href="/admin/new">New experiment</a>
+</div>
+{% if experiments %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>#</th><th>Question</th><th>Brand</th><th>Mode</th><th>Status</th><th>In study</th><th>Created</th></tr>
+    </thead>
+    <tbody>
+      {% for e in experiments %}
+      <tr>
+        <td><a href="/admin/experiments/{{ e.id }}">{{ e.id }}</a></td>
+        <td class="wide"><a href="/admin/experiments/{{ e.id }}">{{ e.query }}</a></td>
+        <td>{{ e.brand or "—" }}</td>
+        <td>{{ e.engine_mode }}</td>
+        <td><span class="status status-{{ e.status }}">{{ status_labels.get(e.status, e.status) }}</span></td>
+        <td>{{ "Yes" if e.is_public else "No" }}</td>
+        <td class="nowrap">{{ e.created_at.strftime("%Y-%m-%d %H:%M") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="muted">No experiments yet. <a href="/admin/new">Launch the first one</a>.</p>
+{% endif %}
+{% endblock %}

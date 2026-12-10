@@ -1,0 +1,33 @@
+<section id="progress" class="card"{% if polling %} hx-get="/admin/experiments/{{ exp.id }}/progress" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <h2>Progress</h2>
+  <p>
+    <span class="status status-{{ exp.status }}">{{ status_labels.get(exp.status, exp.status) }}</span>
+    {% if exp.phase %}<span class="muted">Phase: {{ exp.phase }}</span>{% endif %}
+  </p>
+  {% if exp.error %}<p class="alert error">{{ exp.error }}</p>{% endif %}
+  {% if progress.planned %}
+  <progress max="{{ progress.planned }}" value="{{ progress.ok }}"></progress>
+  <p>{{ progress.ok }} of {{ progress.planned }} runs done{% if progress.error %}, {{ progress.error }} failed{% endif %}.
+    {% if exp.engine_mode == "replay" %}Replay mode — no API cost.{% else %}Cost so far: {{ "%.2f"|format(progress.cost_usd) }} USD.{% endif %}</p>
+  <p><a href="/admin/experiments/{{ exp.id }}/runs.csv">Download the runs (CSV)</a></p>
+  {% else %}
+  <p class="muted">No runs yet: the worker creates them when it starts the baseline.</p>
+  {% endif %}
+  {% if can_resume or can_cancel %}
+  <div class="actions">
+    {% if can_resume %}
+    <form method="post" action="/admin/experiments/{{ exp.id }}/resume">
+      <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+      <button type="submit">Resume</button>
+    </form>
+    {% endif %}
+    {% if can_cancel %}
+    <form method="post" action="/admin/experiments/{{ exp.id }}/cancel">
+      <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+      <button type="submit" class="danger">Cancel</button>
+    </form>
+    <p class="hint">If the worker is running this experiment, stop it first (docker compose stop worker); otherwise it keeps going until its current phase ends.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
