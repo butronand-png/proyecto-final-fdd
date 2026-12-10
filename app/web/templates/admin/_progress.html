@@ -10,8 +10,12 @@
   <p>{{ progress.ok }} of {{ progress.planned }} runs done{% if progress.error %}, {{ progress.error }} failed{% endif %}.
     {% if exp.engine_mode == "replay" %}Replay mode — no API cost.{% else %}Cost so far: {{ "%.2f"|format(progress.cost_usd) }} USD.{% endif %}</p>
   <p><a href="/admin/experiments/{{ exp.id }}/runs.csv">Download the runs (CSV)</a></p>
-  {% else %}
+  {% elif exp.status in ("queued", "running") %}
   <p class="muted">No runs yet: the worker creates them when it starts the baseline.</p>
+  {% elif exp.status == "done" %}
+  <p class="muted">Imported report: no run data.</p>
+  {% else %}
+  <p class="muted">No runs were made.</p>
   {% endif %}
   {% if can_resume or can_cancel %}
   <div class="actions">

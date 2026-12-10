@@ -47,6 +47,11 @@
        hx-post="/admin/estimate" hx-trigger="input delay:500ms from:#new-experiment" hx-include="#new-experiment">
     {% include "admin/_estimate.html" %}
   </div>
+  {% if engine_mode == "live" %}
+  <div class="field">
+    <label class="check"><input type="checkbox" name="confirm_spend" value="1" required> I understand this experiment makes real Claude API calls and spends money (up to {{ "%.2f"|format(max_experiment_usd) }} USD).</label>
+  </div>
+  {% endif %}
   <button type="submit">Launch experiment</button>
 </form>
 {% endblock %}

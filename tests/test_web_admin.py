@@ -14,15 +14,20 @@ import re
 from contextlib import asynccontextmanager
 
 import httpx
+import jinja2
 import pytest
 
 import app.web.main as web_main
 from app.arms import ArmSpec, baseline_arms
 from app.config import Settings
 from app.engine import RunResult
+from app.limiter import NoopLimiter
+from app.pipeline import run_experiment
 from app.pricing import Usage, estimate_experiment_cost, estimate_experiment_runs
-from app.web.main import ArqQueue, MemoryQueue, create_app
+from app.queue import ArqQueue, MemoryQueue
+from app.web.main import create_app
 from app.web.security import MemoryHits, RedisHits, check_password
+from tests.test_pipeline import FailingEngine, NeverExtractor, PartialCostError, ScriptedEngine
 
 PW = "correct horse battery staple"
 Q = "What's the best CRM for a small marketing agency?"
@@ -31,6 +36,7 @@ CSV_HEADER = "key,arm,kind,idx,status,recommended,n_results,leak,searches,stop_r
 CANCEL_NOTE = ("If the worker is running this experiment, stop it first (docker compose stop worker); "
                "otherwise it keeps going until its current phase ends.")
 DUPLICATE_NOTICE = "That form was already submitted, so no second experiment was created."
+SPEND_ERROR = "Please confirm the spend to launch a live experiment."
 DEMO = {"query": Q, "brand": "Monday", "brand_aliases": ["monday.com", "Monday CRM"],
         "competitors": ["HubSpot|HubSpot CRM", "Salesforce"], "sources": ["g2.com", "capterra.com"]}
 
@@ -131,6 +137,8 @@ async def test_admin_requires_login(store, tmp_path):
         # htmx seguiría el 303 por su cuenta y pegaría la página de acceso en el fragmento.
         r = await c.get(f"/admin/experiments/{eid}/progress", headers={"HX-Request": "true"})
         assert (r.status_code, r.headers["hx-redirect"]) == (401, "/admin/login")
+        r = await c.post("/admin/estimate", data=_form(token), headers={"HX-Request": "true"})  # la estimación
+        assert (r.status_code, r.headers["hx-redirect"]) == (401, "/admin/login")
     assert [(e["id"], e["status"], e["is_public"]) for e in await store.list_experiments()] == [(eid, "queued", False)]
 
 
@@ -144,6 +152,7 @@ async def test_login_wrong_password_401_and_rate_limited(store, tmp_path):
             assert r.status_code == 401 and "Wrong password." in r.text
         r = await c.post("/admin/login", data={"password": PW, "csrf": token})
         assert r.status_code == 429 and "Too many attempts" in r.text  # el intento 11 del minuto, aunque sea el bueno
+        assert r.headers["retry-after"] == "60"
         assert (await c.get("/admin")).status_code == 303
     async with _client(app, ip="203.0.113.7") as other:  # otra IP lleva su propia cuenta
         await login(other)
@@ -164,6 +173,25 @@ async def test_login_rotates_the_session_and_logout_ends_it(store, tmp_path):
         r = await c.post("/admin/logout", data={"csrf": after})
         assert (r.status_code, r.headers["location"]) == (303, "/admin/login")
         assert (await c.get("/admin")).status_code == 303
+
+
+@pytest.mark.db
+async def test_changing_the_admin_password_ends_every_session(store, tmp_path):
+    eid = await _experiment(store)
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        cookies = httpx.Cookies(c.cookies)  # la cookie de sesión, copiada (otra máquina, otra pestaña)
+    # Otro proceso con la misma configuración la acepta; con otra ADMIN_PASSWORD (la misma SECRET_KEY), no.
+    for password, admitted in ((PW, True), ("a brand new password", False)):
+        async with _client(_app(store, tmp_path, admin_password=password)) as c:
+            c.cookies.update(cookies)
+            r = await c.get("/admin")
+            assert r.status_code == (200 if admitted else 303), password
+            if not admitted:  # las mismas respuestas que sin sesión
+                assert r.headers["location"] == "/admin/login"
+                r = await c.get(f"/admin/experiments/{eid}/progress", headers={"HX-Request": "true"})
+                assert (r.status_code, r.headers["hx-redirect"]) == (401, "/admin/login")
+                assert (await c.get("/admin/login")).status_code == 200  # muestra el formulario, no manda a /admin
 
 
 @pytest.mark.db
@@ -217,24 +245,50 @@ async def test_memory_hits_counts_per_key_in_a_window_that_starts_at_the_first_h
     assert await hits.hit("a", 2, 60) is True  # 60 s después del primer intento empieza otra ventana
 
 
-async def test_redis_hits_counts_with_incr_and_sets_the_window_with_expire_nx():
-    class FakeRedis:
+async def test_redis_hits_sends_incr_and_expire_nx_in_one_transaction():
+    class FakePipeline:
+        """Como el Pipeline de redis.asyncio: los comandos se apilan sin await y `execute` los manda juntos."""
+
+        def __init__(self, redis, transaction):
+            self.redis, self.transaction, self.stack = redis, transaction, []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            self.stack = []
+
+        def incr(self, k):
+            self.stack.append(("incr", k))
+            return self
+
+        def expire(self, k, seconds, nx=False):
+            self.stack.append(("expire", k, seconds, nx))
+            return self
+
+        async def execute(self):
+            self.redis.sent.append((self.transaction, list(self.stack)))
+            results = []
+            for cmd in self.stack:
+                if cmd[0] == "incr":
+                    self.redis.counts[cmd[1]] = self.redis.counts.get(cmd[1], 0) + 1
+                results.append(self.redis.counts[cmd[1]] if cmd[0] == "incr" else True)
+            self.stack = []
+            return results
+
+    class FakeRedis:  # sin incr ni expire sueltos: todo pasa por la transacción
         def __init__(self):
-            self.calls, self.counts = [], {}
+            self.sent, self.counts = [], {}
 
-        async def incr(self, k):
-            self.calls.append(("incr", k))
-            self.counts[k] = self.counts.get(k, 0) + 1
-            return self.counts[k]
-
-        async def expire(self, k, seconds, nx=False):
-            self.calls.append(("expire", k, seconds, nx))
-            return True
+        def pipeline(self, transaction=True):
+            return FakePipeline(self, transaction)
 
     redis = FakeRedis()
     hits = RedisHits(redis)
     assert [await hits.hit("login:203.0.113.7", 2, 60) for _ in range(3)] == [True, True, False]
-    assert redis.calls[:2] == [("incr", "hits:login:203.0.113.7"), ("expire", "hits:login:203.0.113.7", 60, True)]
+    k = "hits:login:203.0.113.7"
+    # MULTI/EXEC: una caída entre INCR y EXPIRE no puede dejar la llave sin expiración.
+    assert redis.sent == [(True, [("incr", k), ("expire", k, 60, True)])] * 3
 
 
 @pytest.mark.parametrize("environment, secure", [("dev", False), ("prod", True)])
@@ -247,19 +301,6 @@ async def test_session_cookie_is_httponly_lax_and_secure_in_prod(tmp_path, envir
 
 
 # --- la app y sus conexiones ---
-
-async def test_arq_queue_enqueues_the_worker_job_with_its_id():
-    class Pool:
-        def __init__(self):
-            self.calls = []
-
-        async def enqueue_job(self, *args, **kwargs):
-            self.calls.append((args, kwargs))
-
-    pool = Pool()
-    await ArqQueue(pool).enqueue_experiment(7)
-    assert pool.calls == [(("experiment_job", 7), {"_job_id": "exp-7"})]
-
 
 async def test_lifespan_opens_nothing_when_store_and_queue_are_injected(tmp_path, monkeypatch):
     def boom(*args, **kwargs):
@@ -456,6 +497,26 @@ async def test_live_mode_rejects_an_estimate_over_the_cap(store, tmp_path):
 
 
 @pytest.mark.db
+async def test_live_create_needs_the_spend_confirmation(store, tmp_path):
+    queue = MemoryQueue()
+    async with _client(_app(store, tmp_path, queue=queue, engine_mode="live")) as c:
+        await login(c)
+        page = (await c.get("/admin/new")).text
+        box = re.search(r'<input[^>]*\bname="confirm_spend"[^>]*>', page)
+        assert box and "required" in box.group(0) and "checked" not in box.group(0)  # un Enter no lo envía
+        assert ("I understand this experiment makes real Claude API calls and spends money (up to 15.00 USD)."
+                in page)
+        data = await new_form(c)  # sin la casilla, como un Enter en un campo de texto
+        r = await c.post("/admin/experiments", data=data)
+        assert r.status_code == 400 and SPEND_ERROR in r.text
+        assert [_field(r.text, n) for n in FIELDS] == [data[n] for n in FIELDS]  # lo escrito vuelve
+        assert _field(r.text, "form_id") == data["form_id"]  # el mismo formulario, sin reclamar
+        assert await store.list_experiments() == [] and queue.ids == []
+        exp_id = _created_id(await c.post("/admin/experiments", data={**data, "confirm_spend": "1"}))
+    assert queue.ids == [exp_id] and (await store.get_experiment(exp_id))["engine_mode"] == "live"
+
+
+@pytest.mark.db
 async def test_estimate_fragment_shows_runs_and_cost(store, tmp_path):
     sizes = dict(n_b0=6, n_sb=2, n_arm=3)
     async with _client(_app(store, tmp_path, **sizes)) as c:
@@ -489,6 +550,7 @@ async def test_new_form_posts_the_estimate_with_htmx(store, tmp_path):
     assert 'hx-post="/admin/estimate"' in page and 'hx-include="#new-experiment"' in page
     assert "One per line or comma-separated; up to 10" in page
     assert [_field(page, n) for n in FIELDS] == [""] * 5
+    assert 'name="confirm_spend"' not in page  # en replay no hay gasto que confirmar
 
 
 @pytest.mark.db
@@ -575,6 +637,21 @@ async def test_progress_partial_stops_polling_when_done(store, tmp_path):
             assert "hx-trigger" not in (await c.get(f"/admin/experiments/{eid}")).text, status
 
 
+NO_RUNS = {"waiting": "No runs yet: the worker creates them when it starts the baseline.",
+           "imported": "Imported report: no run data.", "stopped": "No runs were made."}
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("status, case", [("queued", "waiting"), ("running", "waiting"), ("done", "imported"),
+                                          ("error", "stopped"), ("paused_budget", "stopped")])
+async def test_progress_without_runs_says_why(store, tmp_path, status, case):
+    eid = await _experiment(store, status=status)  # sin corridas: un reporte importado (R39) si está done
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        page = (await c.get(f"/admin/experiments/{eid}/progress")).text
+    assert [k for k, sentence in NO_RUNS.items() if sentence in page] == [case]
+
+
 @pytest.mark.db
 async def test_progress_shows_cost_only_in_live_mode(store, tmp_path):
     replay = await _experiment(store)
@@ -627,6 +704,28 @@ async def test_resume_works_from_error_and_changes_nothing_in_other_states(store
 
 
 @pytest.mark.db
+async def test_resume_retries_the_failed_runs_and_moves_past_the_baseline(store, tmp_path):
+    eid = await _experiment(store)
+    await store.add_to_pool([f"p{i}.com" for i in range(20)])
+    kw = dict(store=store, extractor=NeverExtractor(), limiter=NoopLimiter(),
+              settings=Settings(_env_file=None, n_b0=10, n_sb=4, n_arm=5, max_concurrency=4))
+    brands = lambda code, i: ["hubspot", "monday"]  # noqa: E731
+    # Cada corrida de SB falla en la pasada y en el reintento (2 intentos) y paga 0.003 cada vez: 4 de 14 > 20 %.
+    assert await run_experiment(eid, engine=FailingEngine(brands, PartialCostError("cut")), **kw) == "error"
+    assert (await store.get_experiment(eid))["error"] == "4 of 14 failed runs in baseline"
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        r = await c.post(f"/admin/experiments/{eid}/resume", data={"csrf": await csrf(c, "/admin")})
+    assert (r.status_code, (await store.get_experiment(eid))["status"]) == (303, "queued")
+    engine = ScriptedEngine(brands)  # ahora la API responde
+    assert await run_experiment(eid, engine=engine, **kw) == "done"  # no vuelve a "4 of 14 failed runs"
+    assert sorted(x for x in engine.calls if x[0] in ("B0", "SB")) == [("SB", i) for i in range(4)]
+    sb = [run for run in await store.runs(eid) if run["code"] == "SB"]
+    assert [run["status"] for run in sb] == ["ok"] * 4
+    assert [run["cost_usd"] for run in sb] == pytest.approx([2 * 0.003 + 0.0005] * 4)  # lo ya pagado se conserva
+
+
+@pytest.mark.db
 async def test_resume_refuses_an_experiment_from_the_other_engine_mode(store, tmp_path):
     queue = MemoryQueue()
     eid = await _experiment(store, engine_mode="live")
@@ -669,15 +768,76 @@ async def test_cancel_leaves_done_and_error_alone(store, tmp_path, status, error
 
 
 @pytest.mark.db
-async def test_publish_toggles_is_public(store, tmp_path):
+async def test_cancel_never_overwrites_an_experiment_that_finished_meanwhile(store, tmp_path, monkeypatch):
+    eid = await _experiment(store, status="running")
+    stale = await store.get_experiment(eid)  # lo que leería la ruta: todavía corre...
+    await store.set_status(eid, "done")  # ...y el pipeline termina antes de que escriba
+
+    async def read_stale(exp_id):
+        return stale
+
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        token = await csrf(c, "/admin")
+        monkeypatch.setattr(store, "get_experiment", read_stale)
+        r = await c.post(f"/admin/experiments/{eid}/cancel", data={"csrf": token})
+    monkeypatch.undo()
+    assert (r.status_code, r.headers["location"]) == (303, f"/admin/experiments/{eid}")
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["error"]) == ("done", None)
+
+
+@pytest.mark.db
+async def test_publish_sets_the_state_the_page_asked_for(store, tmp_path):
+    eid = await _experiment(store, status="done")
+    target = re.compile(r'<input type="hidden" name="public" value="([01])">')
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        token = await csrf(c, "/admin")
+        page = (await c.get(f"/admin/experiments/{eid}")).text
+        assert target.findall(page) == ["1"] and "List in the study" in page
+        # Dos clics (o una segunda pestaña vieja) piden lo mismo dos veces: el segundo no lo regresa.
+        for public, expected in (("1", True), ("1", True), ("0", False), ("0", False)):
+            r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, "public": public})
+            assert (r.status_code, r.headers["location"]) == (303, f"/admin/experiments/{eid}")
+            assert (await store.get_experiment(eid))["is_public"] is expected
+        await store.set_public(eid, True)
+        page = (await c.get(f"/admin/experiments/{eid}")).text
+        assert target.findall(page) == ["0"] and "Remove from the study" in page
+        for bad in ({}, {"public": ""}, {"public": "yes"}, {"public": "true"}):
+            r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, **bad})
+            assert r.status_code == 400, bad
+    assert (await store.get_experiment(eid))["is_public"] is True
+
+
+@pytest.mark.db
+async def test_errors_are_html_pages_with_a_fixed_message(store, tmp_path):
     eid = await _experiment(store, status="done")
     async with _client(_app(store, tmp_path)) as c:
         await login(c)
         token = await csrf(c, "/admin")
-        for expected in (True, False):
-            r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token})
-            assert (r.status_code, r.headers["location"]) == (303, f"/admin/experiments/{eid}")
-            assert (await store.get_experiment(eid))["is_public"] is expected
+        cases = [
+            (await c.get("/admin/experiments/999"), 404, "Not found."),
+            (await c.get("/no-such-page-zzq"), 404, "Not found."),
+            (await c.get("/static/no-such-file-zzq.css"), 404, "Not found."),
+            (await c.post(f"/admin/experiments/{eid}/cancel", data={"csrf": "old-token-zzq"}), 403,
+             "This form expired. Reload the page and try again."),
+            (await c.get("/admin/experiments/not-a-number-zzq"), 400, "The request was not valid."),  # antes 422
+            (await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, "public": "zzq"}), 400,
+             "The request was not valid."),
+        ]
+        health = await c.get("/healthz")
+    for r, status, message in cases:
+        assert (r.status_code, r.headers["content-type"]) == (status, "text/html; charset=utf-8"), r.text
+        assert message in r.text and "<title>Error" in r.text and "Acme" in r.text
+        assert "zzq" not in r.text and "detail" not in r.text  # nada de la petición ni del detalle
+    assert health.json() == {"ok": True}
+
+
+def test_templates_escape_every_file_type(tmp_path):
+    env = create_app(_settings(tmp_path), queue=MemoryQueue()).state.templates.env
+    note = env.overlay(loader=jinja2.DictLoader({"note.txt": "{{ x }}"})).get_template("note.txt")
+    assert note.render(x="<b>") == "&lt;b&gt;"
 
 
 @pytest.mark.db

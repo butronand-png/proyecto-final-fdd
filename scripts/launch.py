@@ -8,7 +8,7 @@ Valida las entradas con las mismas reglas del formulario web. En modo `live` (EN
 fuentes, es modo estudio. Imprime el id y la URL del reporte.
 
 En modo `replay`, si `demo.json` (junto a REPLAY_PATH) trae brazos y la misma pregunta y fuentes, crea esos
-brazos grabados antes de encolar (`app.demo.apply_recorded_arms`) e imprime si los usó.
+brazos grabados antes de encolar (`app.queue.create_and_enqueue`) e imprime si los usó.
 """
 from __future__ import annotations
 
@@ -19,22 +19,19 @@ from arq import create_pool
 from arq.connections import RedisSettings
 
 from app.config import Settings, get_settings
-from app.demo import apply_recorded_arms, demo_path
+from app.demo import demo_path
 from app.inputs import ExperimentInputs, validate_experiment_inputs
+from app.queue import ArqQueue, create_and_enqueue
 from app.store import Store
 
 
 async def launch(*, store: Store, queue, settings: Settings, inputs: ExperimentInputs,
                  base_url: str) -> tuple[int, str, bool]:
-    """Crea el experimento y lo encola. Devuelve (id, URL del reporte, si usó los brazos grabados de la demo)."""
-    exp_id, token = await store.create_experiment(
-        query=inputs.query, brand=inputs.brand, brand_aliases=inputs.brand_aliases,
-        competitors=inputs.competitors, sources=inputs.sources, engine_mode=settings.engine_mode,
-        model=settings.engine_model, tool_version=settings.search_tool_version, est_cost_usd=inputs.est_cost_usd)
-    # Antes de encolar: en replay, la demo repite sus brazos grabados aunque la pila de dominios haya crecido.
-    recorded = await apply_recorded_arms(store, exp_id, query=inputs.query, sources=inputs.sources,
-                                         settings=settings)
-    await queue.enqueue_job("experiment_job", exp_id, _job_id=f"exp-{exp_id}")
+    """Crea el experimento y lo encola en `queue`, un pool de arq, como el admin (`create_and_enqueue`).
+
+    Devuelve (id, URL del reporte, si usó los brazos grabados de la demo).
+    """
+    exp_id, token, recorded = await create_and_enqueue(store, ArqQueue(queue), settings, inputs)
     return exp_id, f"{base_url.rstrip('/')}/r/{token}", recorded
 
 

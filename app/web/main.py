@@ -7,26 +7,30 @@ contador de intentos por IP.
 from __future__ import annotations
 
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any
 
+import jinja2
 from arq import create_pool
 from arq.connections import RedisSettings
 from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import Settings, get_settings
-from app.demo import apply_recorded_arms, load_demo
+from app.demo import load_demo
 from app.inputs import ExperimentInputs, validate_experiment_inputs
 from app.pricing import estimate_experiment_runs
+from app.queue import ArqQueue, Queue, create_and_enqueue
 from app.report import runs_csv
-from app.store import CANCELLED, Store
+from app.store import CANCELLABLE, Store
 from app.web.security import (Hits, MemoryHits, RedisHits, check_password, client_ip, csrf_token, end_session,
                               is_admin, require_admin, start_admin_session, verify_csrf)
 
@@ -34,35 +38,15 @@ WEB_DIR = Path(__file__).parent
 
 LOGIN_LIMIT, LOGIN_WINDOW_S = 10, 60  # más de 10 intentos por minuto desde una IP: 429
 FORM_ID_WINDOW_S = 3600  # un form_id lanza un solo experimento; otro envío con él en esta hora no lanza nada
+SPEND_NOT_CONFIRMED = "Please confirm the spend to launch a live experiment."
 STOPPED = ("done", "error", "paused_budget")  # el progreso deja de actualizarse
 RESUMABLE = ("paused_budget", "error")
-CANCELLABLE = ("queued", "running", "paused_budget")
 STATUS_LABELS = {"queued": "Queued", "running": "Running", "done": "Done", "error": "Error",
                  "paused_budget": "Paused: spending cap"}
-
-
-class Queue(Protocol):
-    async def enqueue_experiment(self, exp_id: int) -> None: ...
-
-
-class ArqQueue:
-    """La cola de arq, con el trabajo y el id (`exp-{id}`) que espera el worker; arq no repite un id en cola."""
-
-    def __init__(self, pool) -> None:
-        self._pool = pool
-
-    async def enqueue_experiment(self, exp_id: int) -> None:
-        await self._pool.enqueue_job("experiment_job", exp_id, _job_id=f"exp-{exp_id}")
-
-
-class MemoryQueue:
-    """Cola en memoria para las pruebas: guarda los ids encolados en `.ids`."""
-
-    def __init__(self) -> None:
-        self.ids: list[int] = []
-
-    async def enqueue_experiment(self, exp_id: int) -> None:
-        self.ids.append(exp_id)
+# Las páginas de error dicen el código y uno de estos mensajes fijos; nunca datos de la petición ni detalles.
+ERROR_MESSAGES = {400: "The request was not valid.", 401: "Log in to continue.",
+                  403: "This form expired. Reload the page and try again.", 404: "Not found.",
+                  429: "Too many attempts. Wait a minute and try again."}
 
 
 # --- Ayudantes ---
@@ -76,8 +60,9 @@ def _store(request: Request) -> Store:
 
 
 def _render(request: Request, name: str, context: dict[str, Any] | None = None, *,
-            status_code: int = 200) -> Response:
-    return request.app.state.templates.TemplateResponse(request, name, context or {}, status_code=status_code)
+            status_code: int = 200, headers: Mapping[str, str] | None = None) -> Response:
+    return request.app.state.templates.TemplateResponse(request, name, context or {}, status_code=status_code,
+                                                        headers=headers)
 
 
 def _see_other(url: str) -> RedirectResponse:
@@ -134,8 +119,8 @@ admin = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
 
 
 class ExperimentForm(BaseModel):
-    """El formulario de un experimento tal como llega. Todo campo tiene default: si faltara uno, FastAPI
-    respondería 422 antes de revisar el token (403) o de validar con el mensaje para el usuario (400)."""
+    """El formulario de un experimento tal como llega. Todo campo tiene default: si faltara uno, FastAPI cortaría
+    con su error de validación antes de revisar el token (403) o de validar con el mensaje para el usuario (400)."""
 
     csrf: str = ""
     form_id: str = ""
@@ -144,6 +129,7 @@ class ExperimentForm(BaseModel):
     aliases: str = ""
     competitors: str = ""
     sources: str = ""
+    confirm_spend: str = ""  # la casilla del modo live; el navegador la manda solo marcada
 
 
 def _validate(settings: Settings, form: ExperimentForm) -> ExperimentInputs:
@@ -185,11 +171,12 @@ def _demo_form(demo: dict) -> ExperimentForm:
 
 
 def _new_page(request: Request, form: ExperimentForm, *, estimate_form: ExperimentForm | None = None,
-              error: str | None = None, status_code: int = 200) -> Response:
-    """El formulario, con un form_id nuevo en cada página: con él, el formulario lanza un solo experimento."""
+              form_id: str | None = None, error: str | None = None, status_code: int = 200) -> Response:
+    """El formulario, con un form_id nuevo en cada página (o el que se pide conservar): con él, el formulario
+    lanza un solo experimento."""
     settings = _settings(request)
     return _render(request, "admin/new.html",
-                   {"form": form, "form_id": secrets.token_urlsafe(16), "error": error,
+                   {"form": form, "form_id": form_id or secrets.token_urlsafe(16), "error": error,
                     "demo_available": _recorded_demo(settings) is not None,
                     **_estimate_context(settings, estimate_form)}, status_code=status_code)
 
@@ -243,6 +230,9 @@ async def create_experiment(request: Request, form: Annotated[ExperimentForm, Fo
         inputs = _validate(settings, form)
     except ValueError as e:
         return _new_page(request, form, error=str(e), status_code=400)
+    if settings.engine_mode == "live" and not form.confirm_spend:
+        # Como el --yes-spend del CLI. Antes de reclamar el form_id: la misma página se corrige y se vuelve a enviar.
+        return _new_page(request, form, form_id=form.form_id, error=SPEND_NOT_CONFIRMED, status_code=400)
     if not form.form_id:
         return _new_page(request, form, error="The form is out of date. Check the inputs and launch again.",
                          status_code=400)
@@ -250,13 +240,7 @@ async def create_experiment(request: Request, form: Annotated[ExperimentForm, Fo
     # El token CSRF no sirve de llave porque es el mismo en toda la sesión.
     if not await request.app.state.hits.hit(f"create:{form.form_id}", 1, FORM_ID_WINDOW_S):
         return _see_other("/admin?duplicate=1")
-    exp_id, _ = await store.create_experiment(
-        query=inputs.query, brand=inputs.brand, brand_aliases=inputs.brand_aliases, competitors=inputs.competitors,
-        sources=inputs.sources, engine_mode=settings.engine_mode, model=settings.engine_model,
-        tool_version=settings.search_tool_version, est_cost_usd=inputs.est_cost_usd)
-    # Antes de encolar: en replay, la demo repite sus brazos grabados aunque la pila de dominios haya crecido.
-    await apply_recorded_arms(store, exp_id, query=inputs.query, sources=inputs.sources, settings=settings)
-    await request.app.state.queue.enqueue_experiment(exp_id)
+    exp_id, _, _ = await create_and_enqueue(store, request.app.state.queue, settings, inputs)
     return _back_to(exp_id)
 
 
@@ -293,17 +277,22 @@ async def resume_experiment(request: Request, exp_id: int, csrf: Annotated[str, 
 @admin.post("/experiments/{exp_id}/cancel")
 async def cancel_experiment(request: Request, exp_id: int, csrf: Annotated[str, Form()] = "") -> Response:
     verify_csrf(request, csrf)
-    exp = await _experiment_or_404(request, exp_id)
-    if exp["status"] in CANCELLABLE:
-        await _store(request).set_status(exp_id, "error", error=CANCELLED)
+    await _experiment_or_404(request, exp_id)
+    # Un solo UPDATE condicional: si terminó (done) o paró entre la página y el clic, no cambia nada.
+    await _store(request).cancel(exp_id)
     return _back_to(exp_id)
 
 
 @admin.post("/experiments/{exp_id}/publish")
-async def toggle_public(request: Request, exp_id: int, csrf: Annotated[str, Form()] = "") -> Response:
+async def publish_experiment(request: Request, exp_id: int, csrf: Annotated[str, Form()] = "",
+                             public: Annotated[str, Form()] = "") -> Response:
+    """La página manda el estado que quiere (public=1 lista, public=0 quita), no un cambio a ciegas: un doble clic o
+    una pestaña vieja repiten el mismo estado en vez de regresarlo."""
     verify_csrf(request, csrf)
-    exp = await _experiment_or_404(request, exp_id)
-    await _store(request).set_public(exp_id, not exp["is_public"])
+    await _experiment_or_404(request, exp_id)
+    if public not in ("0", "1"):
+        raise HTTPException(400, "public must be 0 or 1")
+    await _store(request).set_public(exp_id, public == "1")
     return _back_to(exp_id)
 
 
@@ -314,6 +303,24 @@ async def experiment_runs_csv(request: Request, exp_id: int) -> Response:
 
 
 # --- La app ---
+
+def _error_page(request: Request, status_code: int, headers: Mapping[str, str] | None = None) -> Response:
+    message = ERROR_MESSAGES.get(status_code, "Something went wrong.")
+    return _render(request, "error.html", {"status_code": status_code, "message": message}, status_code=status_code,
+                   headers=headers)
+
+
+async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+    """Errores HTTP en HTML, con las cabeceras de la excepción (Retry-After, HX-Redirect, Location)."""
+    if exc.status_code < 400:  # el 303 de require_admin: una redirección no lleva página
+        return Response(status_code=exc.status_code, headers=exc.headers)
+    return _error_page(request, exc.status_code, exc.headers)
+
+
+async def _invalid_request(request: Request, exc: RequestValidationError) -> Response:
+    """Lo que FastAPI respondería con 422 y el detalle en JSON: 400 con el mensaje fijo."""
+    return _error_page(request, 400)
+
 
 def create_app(settings: Settings | None = None, *, store: Store | None = None, queue: Queue | None = None,
                hits: Hits | None = None) -> FastAPI:
@@ -340,13 +347,17 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None, 
     app = FastAPI(title=settings.product_name, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.store, app.state.queue, app.state.hits = store, queue, hits
-    templates = Jinja2Templates(directory=WEB_DIR / "templates")
+    # autoescape=True en toda plantilla (Starlette solo escapa las .html, .htm y .xml).
+    templates = Jinja2Templates(env=jinja2.Environment(loader=jinja2.FileSystemLoader(WEB_DIR / "templates"),
+                                                       autoescape=True))
     templates.env.globals.update(product_name=settings.product_name, csrf_token=csrf_token,
                                  status_labels=STATUS_LABELS)
     app.state.templates = templates
 
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key,
                        https_only=settings.environment == "prod", same_site="lax")
+    app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(RequestValidationError, _invalid_request)
     app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 
     @app.get("/healthz")

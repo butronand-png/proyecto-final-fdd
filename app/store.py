@@ -24,6 +24,7 @@ from app.engine import RunResult
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 CANCELLED = "Cancelled by admin"  # el `error` que deja el botón Cancel del admin (R51)
+CANCELLABLE = ("queued", "running", "paused_budget")  # los estados en los que Cancel aplica
 
 
 def is_cancelled(exp: dict) -> bool:
@@ -170,23 +171,48 @@ class Store:
         rows = await self._fetchall("SELECT id FROM experiment WHERE status IN ('queued', 'running') ORDER BY id")
         return [r["id"] for r in rows]
 
-    async def set_status(self, id: int, status: str, *, phase: str | None = None, error: str | None = None) -> None:
-        """Con `phase` o `error` en None conserva el valor actual. `done` y `error` fijan finished_at."""
-        await self._execute(
+    async def set_status(self, id: int, status: str, *, phase: str | None = None, error: str | None = None) -> bool:
+        """Con `phase` o `error` en None conserva el valor actual. `done` y `error` fijan finished_at.
+
+        No toca un experimento cancelado por el admin (solo `requeue` quita un cancel). True si lo cambió.
+        """
+        row = await self._fetchone(
             """UPDATE experiment
                SET status = %(status)s::text,
                    phase = COALESCE(%(phase)s::text, phase),
                    error = COALESCE(%(error)s::text, error),
                    finished_at = CASE WHEN %(status)s::text IN ('done', 'error') THEN now() ELSE finished_at END
-               WHERE id = %(id)s""",
-            {"id": id, "status": status, "phase": phase, "error": error},
+               WHERE id = %(id)s AND NOT (status = 'error' AND error IS NOT DISTINCT FROM %(cancelled)s)
+               RETURNING id""",
+            {"id": id, "status": status, "phase": phase, "error": error, "cancelled": CANCELLED},
         )
+        return row is not None
+
+    async def cancel(self, id: int) -> bool:
+        """El Cancel del admin, en un solo UPDATE condicional: solo si aún puede correr (CANCELLABLE). Un
+        experimento que acaba de terminar (done) o que ya paró no cambia. True si lo canceló."""
+        row = await self._fetchone(
+            """UPDATE experiment SET status = 'error', error = %s, finished_at = now()
+               WHERE id = %s AND status = ANY(%s) RETURNING id""",
+            (CANCELLED, id, list(CANCELLABLE)),
+        )
+        return row is not None
 
     async def requeue(self, id: int) -> None:
-        """Lo deja `queued` para reanudarlo: borra `error` y `finished_at` (set_status no puede, por el COALESCE)
-        y conserva la fase."""
-        await self._execute(
-            "UPDATE experiment SET status = 'queued', error = NULL, finished_at = NULL WHERE id = %s", (id,))
+        """Lo deja `queued` para reanudarlo (Resume): borra `error` y `finished_at` (set_status no puede, por el
+        COALESCE) y conserva la fase. Es lo único que quita un cancel del admin.
+
+        Sus corridas fallidas vuelven a `pending` con 0 intentos, así que se reintentan (hasta dos veces más): con
+        2 intentos `pending_runs` ya no las tomaría y la fase volvería al mismo error. Conservan su costo, porque
+        `finish_run` y `fail_run` le suman.
+        """
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE experiment SET status = 'queued', error = NULL, finished_at = NULL WHERE id = %s", (id,))
+                await conn.execute(
+                    """UPDATE run SET status = 'pending', attempts = 0, error = NULL
+                       WHERE experiment_id = %s AND status = 'error'""", (id,))
 
     async def set_brand(self, id: int, brand: str | None) -> None:
         await self._execute("UPDATE experiment SET brand = %s WHERE id = %s", (brand, id))

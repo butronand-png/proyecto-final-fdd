@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from app.arms import baseline_arms
 from app.engine import RunResult
 from app.pricing import Usage
-from app.store import Store
+from app.store import CANCELLED, Store
 pytestmark = pytest.mark.db
 
 def _result(cost=0.0152):
@@ -162,3 +162,66 @@ async def test_requeue_clears_error_and_finished_at_and_keeps_phase(store, exp):
     e = await store.get_experiment(exp)
     assert (e["status"], e["phase"], e["error"], e["finished_at"]) == ("queued", "interventions", None, None)
     assert exp in await store.resumable_experiment_ids()
+
+
+# --- Cancel del admin (R51) sin carreras, y reanudar reintenta las corridas fallidas ---
+
+@pytest.mark.parametrize("status", ["queued", "running", "paused_budget"])
+async def test_cancel_applies_while_the_experiment_can_still_run(store, exp, status):
+    if status != "queued":
+        await store.set_status(exp, status, phase="baseline")
+    assert await store.cancel(exp) is True
+    e = await store.get_experiment(exp)
+    assert (e["status"], e["error"]) == ("error", CANCELLED) and e["finished_at"] is not None
+
+@pytest.mark.parametrize("status, error", [("done", None), ("error", "3 of 10 failed runs in baseline")])
+async def test_cancel_changes_nothing_once_the_experiment_stopped(store, exp, status, error):
+    await store.set_status(exp, status, phase="report", error=error)
+    before = await store.get_experiment(exp)
+    assert await store.cancel(exp) is False
+    assert await store.get_experiment(exp) == before
+
+async def test_set_status_never_overwrites_a_cancel_and_requeue_clears_it(store, exp):
+    assert await store.set_status(exp, "running", phase="baseline") is True
+    assert await store.cancel(exp) is True
+    before = await store.get_experiment(exp)
+    for status, kw in (("running", {"phase": "interventions"}), ("paused_budget", {}), ("done", {}),
+                       ("error", {"error": "4 of 14 failed runs in baseline"})):
+        assert await store.set_status(exp, status, **kw) is False, status
+    assert await store.get_experiment(exp) == before
+    await store.requeue(exp)  # Resume: lo único que quita un cancel
+    assert await store.set_status(exp, "running", phase="baseline") is True
+    e = await store.get_experiment(exp)
+    assert (e["status"], e["error"], e["phase"]) == ("running", None, "baseline")
+
+async def test_set_status_still_applies_after_any_other_error(store, exp):
+    await store.set_status(exp, "error")  # error en NULL
+    assert await store.set_status(exp, "running", phase="baseline") is True
+    await store.set_status(exp, "error", error="4 of 14 failed runs in baseline")
+    assert await store.set_status(exp, "running") is True
+    assert (await store.get_experiment(exp))["status"] == "running"
+
+async def test_requeue_resets_the_failed_runs_and_keeps_their_cost(store, exp):
+    await store.ensure_arms(exp, baseline_arms(3, 1))
+    await store.finish_run(f"{exp}|B0|0", _result(0.01), [], 0.0)
+    for _ in range(2):  # agotó sus dos intentos
+        await store.fail_run(f"{exp}|B0|1", "boom", 0.003)
+    await store.fail_run(f"{exp}|SB|0", "boom", 0.001)
+    other, _ = await store.create_experiment(query="q2", brand=None, brand_aliases=[], competitors=[], sources=[],
+                                             engine_mode="replay", model="m", tool_version="t", est_cost_usd=0)
+    await store.ensure_arms(other, baseline_arms(1, 0))
+    await store.fail_run(f"{other}|B0|0", "boom", 0.002)
+    await store.set_status(exp, "error", phase="baseline", error="2 of 4 failed runs in baseline")
+    await store.requeue(exp)
+    rows = {r["key"]: (r["status"], r["attempts"], r["error"], round(r["cost_usd"], 6)) for r in await store._fetchall(
+        "SELECT key, status, attempts, error, cost_usd::float8 AS cost_usd FROM run")}
+    assert rows == {
+        f"{exp}|B0|0": ("ok", 0, None, 0.01),
+        f"{exp}|B0|1": ("pending", 0, None, 0.006),  # el costo ya pagado se queda: finish_run le suma
+        f"{exp}|B0|2": ("pending", 0, None, 0.0),
+        f"{exp}|SB|0": ("pending", 0, None, 0.001),
+        f"{other}|B0|0": ("error", 1, "boom", 0.002),  # otro experimento: no se toca
+    }
+    assert {r["key"] for r in await store.pending_runs(exp, {"baseline", "no_search"})} == {
+        f"{exp}|B0|1", f"{exp}|B0|2", f"{exp}|SB|0"}
+    assert await store.spent_experiment(exp) == pytest.approx(0.017)

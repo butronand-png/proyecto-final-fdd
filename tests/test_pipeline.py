@@ -313,3 +313,37 @@ async def test_resume_with_larger_n_b0_adds_no_runs(store):
     assert await run_experiment(eid, settings=S(n_b0=20), **_kw(store, eng)) == "done"
     runs = await store.runs(eid)
     assert sum(1 for r in runs if r["code"] == "B0") == 10 and len(eng.calls) == len(set(eng.calls))
+
+
+# --- R59: un cancel nunca se pisa ---
+
+# Un cancel que cae entre fases (después del último chequeo de la pasada, antes de que la fase siguiente escriba
+# "running") detiene el experimento: la fase siguiente no corre y su mensaje se queda.
+@pytest.mark.parametrize("nth_read, phase", [(1, "baseline"), (3, "interventions"), (4, "report")])
+async def test_a_cancel_between_phases_is_never_overwritten(store, monkeypatch, nth_read, phase):
+    eid = await _new(store)
+    real_runs, reads = store.runs, []
+    async def runs_then_cancel(exp_id):
+        rows = await real_runs(exp_id)
+        reads.append(exp_id)
+        if len(reads) == nth_read:  # 1: la regla del 20 % de la línea base; 3: la de las intervenciones; 4: el reporte
+            assert await store.cancel(exp_id) is True
+        return rows
+    monkeypatch.setattr(store, "runs", runs_then_cancel)
+    eng = ScriptedEngine(_brands)
+    assert await run_experiment(eid, settings=S(), **_kw(store, eng)) == "error"
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["error"], e["phase"]) == ("error", CANCELLED, phase)
+    if phase == "baseline":  # ni una corrida ni un brazo de intervención
+        assert {code for code, _ in eng.calls} == {"B0", "SB"} and (await store.progress(eid))["planned"] == 14
+    if phase == "interventions":
+        assert e["report"] is None
+
+async def test_a_cancelled_experiment_does_not_start(store):
+    eid = await _new(store)
+    assert await store.cancel(eid) is True
+    eng = ScriptedEngine(_brands)
+    assert await run_experiment(eid, settings=S(), **_kw(store, eng)) == "error"
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["error"]) == ("error", CANCELLED) and eng.calls == []
+    assert (await store.progress(eid))["planned"] == 0

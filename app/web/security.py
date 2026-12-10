@@ -1,10 +1,12 @@
 """Seguridad de la web: sesión de admin, CSRF y el contador de intentos por IP.
 
-La sesión es la cookie firmada de Starlette (`SessionMiddleware`). Guarda la marca de admin y un token
-CSRF por sesión, que cada formulario manda en el campo oculto `csrf`.
+La sesión es la cookie firmada de Starlette (`SessionMiddleware`). Guarda la marca de admin, una marca de la
+contraseña con la que se entró y un token CSRF por sesión, que cada formulario manda en el campo oculto `csrf`.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 import time
 from collections.abc import Callable
@@ -14,11 +16,23 @@ from fastapi import HTTPException, Request, status
 
 LOGIN_PATH = "/admin/login"
 _ADMIN = "admin"
+_PASSWORD_TAG = "pw"
 _CSRF = "csrf"
 
 
+def _password_tag(request: Request) -> str:
+    """HMAC-SHA256(SECRET_KEY, ADMIN_PASSWORD), 16 caracteres hex: cambia si cambia la contraseña."""
+    settings = request.app.state.settings
+    return hmac.new(settings.secret_key.encode("utf-8"), (settings.admin_password or "").encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:16]
+
+
 def is_admin(request: Request) -> bool:
-    return request.session.get(_ADMIN) is True
+    """Sesión de admin abierta con la ADMIN_PASSWORD de ahora: cambiarla cierra toda sesión, aun las copiadas."""
+    tag = request.session.get(_PASSWORD_TAG)
+    return (request.session.get(_ADMIN) is True and bool(request.app.state.settings.admin_password)
+            and isinstance(tag, str)
+            and secrets.compare_digest(tag.encode("utf-8"), _password_tag(request).encode("utf-8")))
 
 
 def require_admin(request: Request) -> None:
@@ -59,9 +73,11 @@ def check_password(given: str, expected: str | None) -> bool:
 
 
 def start_admin_session(request: Request) -> None:
-    """Rota la sesión al entrar: la borra y la crea con la marca de admin y un token CSRF nuevo."""
+    """Rota la sesión al entrar: la borra y la crea con la marca de admin, la de la contraseña y un token CSRF
+    nuevo."""
     request.session.clear()
     request.session[_ADMIN] = True
+    request.session[_PASSWORD_TAG] = _password_tag(request)
     request.session[_CSRF] = secrets.token_urlsafe(32)
 
 
@@ -99,7 +115,8 @@ class MemoryHits:
 class RedisHits:
     """Contador en Redis: INCR de `hits:{key}`; el primer intento abre la ventana con EXPIRE NX.
 
-    Con NX, si el proceso cae entre los dos comandos, el siguiente intento pone la expiración que faltó.
+    Los dos comandos van en una transacción (MULTI/EXEC): una caída entre ellos no deja una llave sin
+    expiración, y las llaves de un solo uso (`create:{form_id}`) no tendrían otro intento que la pusiera.
     """
 
     def __init__(self, redis) -> None:
@@ -107,6 +124,6 @@ class RedisHits:
 
     async def hit(self, key: str, limit: int, window_s: int) -> bool:
         k = f"hits:{key}"
-        n = await self._redis.incr(k)
-        await self._redis.expire(k, window_s, nx=True)
+        async with self._redis.pipeline(transaction=True) as pipe:
+            n, _ = await pipe.incr(k).expire(k, window_s, nx=True).execute()
         return n <= limit

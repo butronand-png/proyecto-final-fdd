@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 import app.worker as w
+from app.queue import EXPERIMENT_JOB, job_id
 from app.store import CANCELLED
 
 
@@ -79,6 +80,11 @@ async def test_job_still_runs_an_experiment_with_another_error(calls):
     store = LockStore(True, exp={"id": 7, "status": "error", "error": "3 of 10 failed runs in baseline",
                                  "engine_mode": "live"})
     assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done" and calls == [7]
+
+
+def test_the_queue_uses_the_worker_function_name_and_job_id():
+    # arq registra la función con su __name__: la cola (app.queue) encola con ese nombre y el id exp-{id}.
+    assert EXPERIMENT_JOB == w.experiment_job.__name__ and job_id(7) == "exp-7"
 
 
 def test_worker_settings_values():

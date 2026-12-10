@@ -28,6 +28,7 @@
   <p>Public study: {{ "listed" if exp.is_public else "not listed" }}. Only done experiments appear in the study.</p>
   <form method="post" action="/admin/experiments/{{ exp.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+    <input type="hidden" name="public" value="{{ 0 if exp.is_public else 1 }}">
     <button type="submit" class="secondary">{{ "Remove from the study" if exp.is_public else "List in the study" }}</button>
   </form>
 </section>

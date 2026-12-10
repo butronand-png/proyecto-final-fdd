@@ -8,6 +8,7 @@ from app.engine import make_engine
 from app.extract import make_extractor
 from app.limiter import RedisWindowLimiter
 from app.pipeline import run_experiment
+from app.queue import EXPERIMENT_JOB, job_id
 from app.store import Store, is_cancelled
 
 
@@ -26,7 +27,7 @@ async def startup(ctx: dict) -> None:
         await ctx["redis"].delete(key)
     # Tras una caída o reinicio: re-encola lo que quedó `queued` o `running` (arq deduplica por _job_id).
     for exp_id in await store.resumable_experiment_ids():
-        await ctx["redis"].enqueue_job("experiment_job", exp_id, _job_id=f"exp-{exp_id}")
+        await ctx["redis"].enqueue_job(EXPERIMENT_JOB, exp_id, _job_id=job_id(exp_id))
 
 
 async def shutdown(ctx: dict) -> None:

@@ -69,6 +69,8 @@ input[type="text"], input[type="password"], textarea {
   padding: 8px 10px; border: 1px solid #b8bfca; border-radius: 6px;
 }
 textarea { resize: vertical; }
+label.check { display: flex; align-items: flex-start; gap: 10px; }
+label.check input { flex: none; width: 1.1rem; height: 1.1rem; margin: .2rem 0 0; accent-color: var(--accent); }
 input:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible {
   outline: 3px solid rgba(29, 78, 216, .35); outline-offset: 1px;
 }

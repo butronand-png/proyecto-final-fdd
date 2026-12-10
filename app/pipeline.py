@@ -159,9 +159,12 @@ async def run_experiment(exp_id: int, *, store, engine, extractor, limiter, sett
     if exp["status"] == "done":
         return "done"
     deps = dict(store=store, engine=engine, extractor=extractor, limiter=limiter, settings=settings)
+    # Cada fase empieza escribiendo "running". set_status no pisa un cancel del admin: si no aplicó, el admin lo
+    # canceló (a media pasada o entre fases) y la fase no corre.
 
     # 1. Línea base: B0 y SB.
-    await store.set_status(exp_id, "running", phase="baseline")
+    if not await store.set_status(exp_id, "running", phase="baseline"):
+        return ERROR
     if (await store.progress(exp_id))["planned"] == 0:  # al reanudar no se agregan corridas aunque cambie N_B0
         await store.ensure_arms(exp_id, baseline_arms(settings.n_b0, settings.n_sb))
     outcome = await _run_phase(exp_id, "baseline", BASELINE_KINDS, exp=exp, **deps)
@@ -179,7 +182,8 @@ async def run_experiment(exp_id: int, *, store, engine, extractor, limiter, sett
         exp = await store.get_experiment(exp_id)
 
     # 3. Intervenciones. Los brazos se calculan una sola vez: el pool crece y cambiaría los placebos.
-    await store.set_status(exp_id, "running", phase="interventions")
+    if not await store.set_status(exp_id, "running", phase="interventions"):
+        return ERROR
     runs = await store.runs(exp_id)
     if not any(r["kind"] in INTERVENTION_KINDS for r in runs):
         b0_domains = _b0_domains(runs)
@@ -195,10 +199,10 @@ async def run_experiment(exp_id: int, *, store, engine, extractor, limiter, sett
         return outcome
 
     # 4. Reporte.
-    await store.set_status(exp_id, "running", phase="report")
+    if not await store.set_status(exp_id, "running", phase="report"):
+        return ERROR
     exp = await store.get_experiment(exp_id)
     aliases = AliasMap.for_experiment(exp["brand"], exp["brand_aliases"] or [], exp["competitors"] or [])
     report = build_report(exp, await store.runs(exp_id), aliases=aliases)
     await store.save_report(exp_id, report)
-    await store.set_status(exp_id, "done")
-    return "done"
+    return "done" if await store.set_status(exp_id, "done") else ERROR  # cancelado mientras se armaba el reporte

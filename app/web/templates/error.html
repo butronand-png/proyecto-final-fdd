@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block title %}Error {{ status_code }} · {{ product_name }}{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Error {{ status_code }}</h1>
+  <p>{{ message }}</p>
+</section>
+{% endblock %}
