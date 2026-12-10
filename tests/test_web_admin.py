@@ -796,6 +796,8 @@ async def test_publish_sets_the_state_the_page_asked_for(store, tmp_path):
         token = await csrf(c, "/admin")
         page = (await c.get(f"/admin/experiments/{eid}")).text
         assert target.findall(page) == ["1"] and "List in the study" in page
+        assert ("Only done experiments in study mode (no sources, and the baseline leader as the analyzed brand) "
+                "appear in the study.") in page
         # Dos clics (o una segunda pestaña vieja) piden lo mismo dos veces: el segundo no lo regresa.
         for public, expected in (("1", True), ("1", True), ("0", False), ("0", False)):
             r = await c.post(f"/admin/experiments/{eid}/publish", data={"csrf": token, "public": public})

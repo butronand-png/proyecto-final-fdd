@@ -1,9 +1,10 @@
 """La página del estudio público (`/study`): las preguntas que el admin listó, una fila por pregunta con el enlace a su
 reporte, dos frases que las resumen y el histograma de los efectos de las fuentes contra los de los placebos.
 
-Lista los experimentos terminados, públicos y con reporte (`Store.public_reports`), del más reciente al más viejo. La
-agregación es `app.study.aggregate_study`; las frases y el histograma salen de aquí y la plantilla solo los acomoda.
-Las frases describen mediciones: con 30 corridas por brazo, el mayor efecto de una pregunta puede ser ruido (R63).
+Lista los experimentos terminados, públicos y con reporte (`Store.public_reports`), del más reciente al más viejo, y
+de ellos solo los del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada). La agregación es
+`app.study.aggregate_study`; las frases y el histograma salen de aquí y la plantilla solo los acomoda. Las frases
+describen mediciones: con 30 corridas por brazo, el mayor efecto de una pregunta puede ser ruido (R63).
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from fastapi.responses import Response
 from app.study import aggregate_study
 from app.web.common import render, store_of
 from app.web.formatting import signed, whole_points
-from app.web.report import LABEL_CLASSES
+from app.web.report import LABEL_CLASSES, is_study
 
 study_router = APIRouter()
 
@@ -27,12 +28,19 @@ NOISE = "may be run-to-run noise, so compare {} with the placebo effects below."
 
 @study_router.get("/study")
 async def study_page(request: Request) -> Response:
-    experiments = await store_of(request).public_reports()
-    return render(request, "study.html", study_view(experiments) if experiments else {"rows": []})
+    return render(request, "study.html", study_view(await store_of(request).public_reports()))
 
 
 def study_view(experiments: list[dict]) -> dict[str, Any]:
-    """Lo que la plantilla necesita: las filas con el token de su reporte, las frases, las fechas y el histograma."""
+    """Lo que la plantilla necesita: las filas con el token de su reporte, las frases, las fechas y el histograma.
+
+    Solo cuentan los experimentos del estudio (`is_study`). Uno del cliente o con una marca escrita que no es el
+    líder, listado por error, no sale, ni su enlace secreto: la página lo describiría como una pregunta del estudio.
+    Sin ninguno, la página dice que no hay estudio.
+    """
+    experiments = [e for e in experiments if is_study(e["report"])]
+    if not experiments:
+        return {"rows": []}
     study = aggregate_study([e["report"] for e in experiments])
     dates = sorted(e["report"]["date"] for e in experiments)
     return {

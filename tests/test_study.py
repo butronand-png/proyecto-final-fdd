@@ -76,6 +76,17 @@ def _study_report(ks: dict[str, int], query: str = QUERIES[0], *, raws: list[str
     return build_report(exp, runs, aliases=AliasMap.for_experiment("hubspot", [], []))
 
 
+def _not_studies() -> list[dict]:
+    """Dos reportes que no son del estudio (`is_study`), de días que el estudio no tiene: uno del cliente, con sus
+    fuentes, y uno sin fuentes con una marca escrita que no es el líder (modo "study", pero la marca analizada es
+    monday y el líder de B0 es hubspot)."""
+    client = {**EXP, "query": "What's the best CRM for my agency?",
+              "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc)}
+    typed = {**EXP, "query": "What's the best CRM like Monday?", "sources": [],
+             "created_at": datetime(2026, 12, 2, tzinfo=timezone.utc)}
+    return [build_report(client, scenario(), aliases=AL), build_report(typed, scenario(), aliases=AL)]
+
+
 def _source(name: str, rank: int | None, diff: float | None, q: float | None, label: str = LABEL_NONE) -> dict:
     return {"source": name, "freq_rank": rank, "diff": diff, "q": q, "label": label}
 
@@ -379,6 +390,38 @@ async def test_the_page_escapes_the_question(store, tmp_path):
     assert "&lt;script&gt;alert(1)&lt;/script&gt; best crm?</a>" in page
 
 
+@pytest.mark.db
+async def test_listed_experiments_that_are_not_studies_stay_off_the_page(store, tmp_path):
+    # Listados por error (el botón del admin no revisa el modo): la página no los presenta como preguntas del estudio
+    # ni publica su enlace secreto, que "Remove from the study" no podría revocar.
+    others = _not_studies()
+    tokens = [(await _experiment(store, report, public=True))[1] for report in others]
+    page = (await _get(store, tmp_path)).text
+    assert NO_STUDY in page and "study-data" not in page
+    _, token = await _experiment(store, _study_report(SAME), public=True)
+    page = (await _get(store, tmp_path)).text
+    text = _visible(page)
+    assert f'<a href="/r/{token}">{QUERIES[0]}</a>' in html.unescape(page)
+    assert "Claude Haiku 5.5 via API · 1 question · 2026-12-12" in text and "In 0 of 1 question," in text
+    assert [s["n"] for s in _study_data(page)["series"]] == [4, 2]  # solo los efectos de la pregunta del estudio
+    for report, leaked in zip(others, tokens, strict=True):
+        assert report["query"] not in text and leaked not in page
+
+
+@pytest.mark.db
+async def test_the_hints_describe_the_measured_effect(store, tmp_path):
+    # Con 30 corridas por brazo el mayor efecto puede ser ruido (R63), y los placebos de la gráfica no deberían mover
+    # nada: las explicaciones describen la medición, no dicen que bloquear una fuente cambió la tasa.
+    await _experiment(store, _study_report(SAME), public=True)
+    text = _visible((await _get(store, tmp_path)).text)
+    assert ("Source with the largest effect: the tested source with the largest measured effect (the leader's "
+            "recommendation rate with it blocked minus the baseline rate), with its rank by retrieval and its effect "
+            "in percentage points.") in text
+    assert ("The measured effect of blocking each domain (the leader's rate with it blocked minus the baseline "
+            "rate), in 10-point bins.") in text
+    assert "changed" not in text.lower()
+
+
 async def test_the_histogram_script_is_served_and_its_colors_are_readable(tmp_path):
     async with _client(_app(None, tmp_path)) as c:
         js = await c.get("/static/study.js")
@@ -510,6 +553,20 @@ async def test_publish_refuses_unless_every_experiment_is_done_with_a_report(sto
     assert await asyncio.to_thread(create_study.main, ["--publish", str(done), str(done)]) == 0
     assert (await store.get_experiment(done))["is_public"] is True
     assert f"Listed in the public study: {done}." in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.db
+async def test_publish_refuses_an_experiment_that_is_not_a_study(store, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(create_study, "get_settings", lambda: _settings(tmp_path))
+    study, _ = await _experiment(store, _study_report(SAME))
+    others = [(await _experiment(store, report))[0] for report in _not_studies()]
+    assert await asyncio.to_thread(create_study.main, ["--publish", str(study), *map(str, others)]) == 1
+    out = capsys.readouterr().out.splitlines()
+    for exp_id in others:
+        assert (f"Cannot publish: experiment {exp_id} is not in study mode (no sources, and the baseline leader as "
+                "the analyzed brand).") in out
+    assert "Nothing was published." in out
+    assert [(await store.get_experiment(i))["is_public"] for i in (study, *others)] == [False] * 3
 
 
 @pytest.mark.db

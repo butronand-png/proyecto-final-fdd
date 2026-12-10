@@ -25,7 +25,7 @@
 <section class="card">
   <h2>Report</h2>
   <p>Client link: <a href="/r/{{ exp.public_token }}">/r/{{ exp.public_token }}</a></p>
-  <p>Public study: {{ "listed" if exp.is_public else "not listed" }}. Only done experiments appear in the study.</p>
+  <p>Public study: {{ "listed" if exp.is_public else "not listed" }}. Only done experiments in study mode (no sources, and the baseline leader as the analyzed brand) appear in the study.</p>
   <form method="post" action="/admin/experiments/{{ exp.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
     <input type="hidden" name="public" value="{{ 0 if exp.is_public else 1 }}">

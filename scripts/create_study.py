@@ -10,8 +10,9 @@ de `data/study/crm_queries.txt` y lo encola para el worker, por el mismo camino 
 total. En modo `live` sin --yes-spend solo imprime el plan y sale con 0, sin abrir la base ni la cola. Si el total
 pasa de MAX_DAILY_USD, avisa que el tope diario pausará el estudio (en `replay` no se gasta: no hay aviso).
 
---publish lista esos experimentos en el estudio público (`is_public`). Si alguno no existe, no terminó o no tiene
-reporte, no lista ninguno y sale con 1.
+--publish lista esos experimentos en el estudio público (`is_public`). Si alguno no existe, no terminó, no tiene
+reporte o no es del estudio (`is_study`: sin fuentes y con el líder de B0 como marca analizada), no lista ninguno y
+sale con 1.
 
 --export escribe un arreglo JSON con el volcado de cada experimento (`Store.dump_experiment`), el que lee
 `scripts/import_reports.py` para llevar el estudio a otra máquina. Si alguno no se puede volcar, no escribe nada y
@@ -29,12 +30,14 @@ from pathlib import Path
 from app.config import Settings, get_settings
 from app.inputs import ExperimentInputs, validate_experiment_inputs
 from app.store import Store
+from app.web.report import is_study
 from scripts.export_replay import write_atomically
 from scripts.launch import launch, open_arq_pool, open_store
 
 QUERIES = Path(__file__).resolve().parent.parent / "data" / "study" / "crm_queries.txt"
 DAILY_CAP = ("The daily cap ({:.2f} USD) will pause the study; resume it after 00:00 UTC or raise MAX_DAILY_USD for "
              "this run.")
+NOT_STUDY = "experiment {} is not in study mode (no sources, and the baseline leader as the analyzed brand)"
 
 
 def read_queries(path: Path) -> list[str]:
@@ -68,21 +71,27 @@ async def _create_all(settings: Settings, inputs: list[ExperimentInputs], base_u
         return await create_study(store=store, pool=pool, settings=settings, inputs=inputs, base_url=base_url)
 
 
-async def _dumps(store: Store, ids: list[int]) -> tuple[list[dict], list[str]]:
+async def _dumps(store: Store, ids: list[int], *, study: bool = False) -> tuple[list[dict], list[str]]:
     """El volcado de cada experimento y, aparte, por qué no se pudo volcar alguno: no existe, no terminó o no tiene
-    reporte. Es la misma regla para listarlo en el estudio: solo se publica lo que se puede exportar."""
+    reporte. Para listarlo en el estudio (`study`), además tiene que ser del estudio (`is_study`): `/study` no
+    muestra otros, y su enlace secreto no debe quedar público."""
     dumps, problems = [], []
     for exp_id in ids:
         try:
-            dumps.append(await store.dump_experiment(exp_id))
+            dump = await store.dump_experiment(exp_id)
         except ValueError as e:
             problems.append(str(e))
+            continue
+        if study and not is_study(dump["report"]):
+            problems.append(NOT_STUDY.format(exp_id))
+        else:
+            dumps.append(dump)
     return dumps, problems
 
 
 async def _publish(settings: Settings, ids: list[int]) -> list[str]:
     async with open_store(settings) as store:
-        _, problems = await _dumps(store, ids)
+        _, problems = await _dumps(store, ids, study=True)
         if not problems:
             for exp_id in ids:
                 await store.set_public(exp_id, True)
