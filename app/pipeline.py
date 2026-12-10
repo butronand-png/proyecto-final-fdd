@@ -1,7 +1,8 @@
 """Pipeline de un experimento: línea base, elección de marca, intervenciones y reporte.
 
 `run_experiment` se puede llamar otra vez después de una caída, una pausa por gasto o un reinicio:
-nunca paga dos veces la misma corrida ni agrega brazos al reanudar. No toma el candado del
+nunca repite ni vuelve a pagar una corrida terminada, ni agrega brazos al reanudar. Las corridas que
+estaban en vuelo cuando el worker se detuvo se corren, y se pagan, otra vez. No toma el candado del
 experimento (lo toma el worker).
 """
 from __future__ import annotations

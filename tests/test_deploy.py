@@ -413,6 +413,33 @@ async def test_readme_company_change_stores_the_value_as_text_and_an_empty_answe
         assert await companies() == {"ann@example.com": None, "bob@example.com": "Bob Co"}
 
 
+def test_readme_says_what_the_spending_caps_cover_and_what_a_stop_pays_again():
+    """M4, dinero D2 y D3, ops X1: los topes suponen un solo worker; cada instalación cuenta solo lo de su base, y los
+    dos scripts que llaman directo a la API no cuentan; una corrida en vuelo cuando se detiene el worker se paga otra
+    vez al reanudar."""
+    import app.pipeline
+
+    readme = _readme()
+    caps = readme.split("## Live mode and the spending caps", 1)[1].split("\n## ", 1)[0]
+    assert "for everything spent since 00:00 UTC" not in caps
+    for needle in (
+        "`MAX_DAILY_USD=40` for what this installation's experiments spent since 00:00 UTC",
+        "The caps hold only with one worker, the one `compose.yaml` runs.",
+        "Each installation counts only the spending in its own database.",
+        "so also set a spending limit on the key's workspace in the Anthropic Console.",
+        "Two scripts call the API directly and count toward no cap: `probe_path_blocking` (at most about 0.66 USD, "
+        "with `--n 20`) and `eval_extraction` (about 0.1 USD). Both run only with `--yes-spend`.",
+    ):
+        assert needle in caps, needle
+    architecture = readme.split("## Architecture", 1)[1].split("\n## ", 1)[0]
+    assert "The spending caps assume a single worker" in architecture
+    assert ("without repeating finished runs or paying for them twice. Runs that were in flight when the worker "
+            "stopped are run, and paid, again.") in architecture
+    doc = " ".join(app.pipeline.__doc__.split())
+    assert "nunca paga dos veces la misma corrida" not in doc
+    assert "Las corridas que estaban en vuelo cuando el worker se detuvo se corren, y se pagan, otra vez." in doc
+
+
 def test_readme_live_study_rebuilds_the_images_first():
     """Las imágenes locales pueden ser de un commit viejo: un worker sin la guarda de modo gastaría con código anterior."""
     section = _readme().split("### Running the CRM study", 1)[1].split("\n## ", 1)[0]
