@@ -68,10 +68,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> Res
 async def _server_error(request: Request, exc: Exception) -> Response:
     """Cualquier otra excepción: la página de error en HTML (500, sin detalles) y el traceback al registro.
 
-    Lo que se registra es el método, la ruta y el traceback; nunca el cuerpo de la petición ni sus cabeceras, que
-    en `POST /waitlist` llevan el correo de la persona.
+    Lo que se registra es el método, la plantilla de la ruta (`/r/{token}`) y el traceback; nunca la ruta pedida, que
+    en `/r/...` lleva el enlace secreto del reporte, ni el cuerpo de la petición ni sus cabeceras, que en
+    `POST /waitlist` llevan el correo de la persona.
     """
-    log.error("Unhandled error in %s %s", request.method, request.url.path, exc_info=exc)
+    route = getattr(request.scope.get("route"), "path", "<unmatched>")
+    log.error("Unhandled error in %s %s", request.method, route, exc_info=exc)
     return _error_page(request, 500)
 
 

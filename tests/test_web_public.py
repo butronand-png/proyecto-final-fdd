@@ -588,3 +588,27 @@ async def test_any_other_exception_gets_the_html_error_page_and_a_log_without_th
         traceback.format_exception(*rec.exc_info) if rec.exc_info else []) for rec in caplog.records)
     assert "RuntimeError" in logged and "/boom" in logged and "hunter2" in logged  # el traceback sí
     assert "ana@example.com" not in logged  # lo que mandó la persona, no
+
+
+def _logged(records) -> str:
+    """El mensaje y el traceback de cada línea del registro, como los escribiría el handler."""
+    return "\n".join(f"{rec.getMessage()}\n" + "".join(
+        traceback.format_exception(*rec.exc_info) if rec.exc_info else []) for rec in records)
+
+
+async def test_an_unhandled_error_in_a_report_logs_the_route_not_the_secret_token(caplog):
+    # P2: el enlace del reporte es la única llave del cliente; un 500 bajo /r/ no la deja en el registro.
+    token = "Zq3SecretReportToken9"
+
+    class BrokenStore:
+        async def get_experiment_by_token(self, token: str) -> dict:
+            raise RuntimeError("the database went away")
+
+    async with _client(_app(store=BrokenStore()), raise_app_exceptions=False) as c:
+        with caplog.at_level(logging.ERROR):
+            pages = [await c.get(f"/r/{token}"), await c.get(f"/r/{token}/runs.csv")]
+    assert [r.status_code for r in pages] == [500, 500] and all(token not in r.text for r in pages)
+    logged = _logged(caplog.records)
+    assert "Unhandled error in GET /r/{token}\n" in logged and "Unhandled error in GET /r/{token}/runs.csv" in logged
+    assert "RuntimeError: the database went away" in logged  # el traceback sí
+    assert token not in logged
