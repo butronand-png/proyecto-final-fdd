@@ -60,8 +60,11 @@ def _choose_entry(runs: list[RunResult]) -> tuple[str, str, str]:
     raise RuntimeError("no domain in the B0 results has a URL with a path to block")
 
 
-async def _run_all(engine, reqs: list[RunRequest]) -> tuple[list[RunResult], int, float]:
-    """Corre con a lo sumo CONCURRENCY a la vez. Devuelve (corridas buenas, fallidas, costo total)."""
+async def _run_all(engine, reqs: list[RunRequest]) -> tuple[list[RunResult], list[dict], float]:
+    """Corre con a lo sumo CONCURRENCY a la vez. Devuelve (corridas buenas, errores, costo total).
+
+    Cada error es {arm, idx, error}: el mensaje de la API es parte de lo que la prueba mide.
+    """
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async def one(req: RunRequest):
@@ -73,30 +76,36 @@ async def _run_all(engine, reqs: list[RunRequest]) -> tuple[list[RunResult], int
 
     outs = await asyncio.gather(*(one(r) for r in reqs))
     ok = [o for o in outs if isinstance(o, RunResult)]
-    cost = sum(o.cost_usd for o in ok) + sum(getattr(o, "partial_cost_usd", 0.0) for o in outs if o not in ok)
-    return ok, len(outs) - len(ok), cost
+    errors = [{"arm": r.arm_code, "idx": r.idx, "error": f"{type(o).__name__}: {o}"}
+              for r, o in zip(reqs, outs) if not isinstance(o, RunResult)]
+    cost = sum(o.cost_usd for o in ok) + sum(getattr(o, "partial_cost_usd", 0.0) for o in outs if not isinstance(o, RunResult))
+    return ok, errors, cost
 
 
 async def run_probe(engine, query: str, n: int = 10) -> dict:
-    b0, failed_b0, cost_b0 = await _run_all(engine, [RunRequest(query, "B0", i) for i in range(n)])
+    b0, errors_b0, cost_b0 = await _run_all(engine, [RunRequest(query, "B0", i) for i in range(n)])
     if not b0:
-        raise RuntimeError(f"every B0 run failed ({failed_b0} of {n}); nothing to probe")
+        raise RuntimeError(f"every B0 run failed ({len(errors_b0)} of {n}); nothing to probe. "
+                           f"First error: {errors_b0[0]['error'] if errors_b0 else 'n/a'}")
     domain, host, segment = _choose_entry(b0)
     entries = block_entries(Source(host, segment))
-    pb, failed_pb, cost_pb = await _run_all(
+    pb, errors_pb, cost_pb = await _run_all(
         engine, [RunRequest(query, "PB", i, blocked=tuple(entries)) for i in range(n)])
-    if not pb:
-        raise RuntimeError(f"every blocked run failed ({failed_pb} of {n}); cannot measure leaks")
+
+    errors = errors_b0 + errors_pb
+    base = {"query": query, "entry": Source(host, segment).label, "domain": domain, "prefix": segment,
+            "n_per_arm": n, "failed": len(errors), "errors": errors}
+    if not pb:  # sin corridas bloqueadas buenas no hay denominador: nunca "works"
+        return {**base, "leak_rate": None, "same_domain_other_paths_seen": False, "works": False,
+                "cost_usd": cost_b0 + cost_pb}
 
     leaks = sum(any(is_blocked(x["url"], entries) for x in r.results) for r in pb)
     others = any(registrable_domain(x["url"]) == domain and not is_blocked(x["url"], entries)
                  for r in pb for x in r.results)
     leak_rate = leaks / len(pb)
     return {
-        "query": query, "entry": Source(host, segment).label, "domain": domain, "prefix": segment,
-        "n_per_arm": n, "failed": failed_b0 + failed_pb, "leak_rate": leak_rate,
-        "same_domain_other_paths_seen": others, "works": leak_rate <= MAX_LEAK_RATE and others,
-        "cost_usd": cost_b0 + cost_pb,
+        **base, "leak_rate": leak_rate, "same_domain_other_paths_seen": others,
+        "works": leak_rate <= MAX_LEAK_RATE and others, "cost_usd": cost_b0 + cost_pb,
     }
 
 
@@ -124,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
     result = asyncio.run(run_probe(engine, args.query, args.n))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for e in result["errors"]:
+        print(f"  failed {e['arm']}#{e['idx']}: {e['error']}")
+    if result["leak_rate"] is None:
+        print(f"Every blocked run failed ({result['failed']} failures); cannot measure leaks. "
+              f"cost {result['cost_usd']:.4f} USD. Errors written to {args.out}")
+        return 1
     verdict = "WORKS" if result["works"] else "DOES NOT WORK"
     print(f"Blocked {result['entry']}: leak rate {result['leak_rate']:.1%}, other paths of {result['domain']} "
           f"still seen: {result['same_domain_other_paths_seen']}, failed runs: {result['failed']}, "

@@ -108,7 +108,7 @@ async def test_probe_clean_case():
     assert len([r for r in engine.requests if r.arm_code == "B0"]) == 4
     assert out == {
         "query": Q1, "entry": "g2.com/categories", "domain": "g2.com", "prefix": "categories", "n_per_arm": 4,
-        "failed": 0, "leak_rate": 0.0, "same_domain_other_paths_seen": True, "works": True,
+        "failed": 0, "errors": [], "leak_rate": 0.0, "same_domain_other_paths_seen": True, "works": True,
         "cost_usd": pytest.approx(0.08)}
 
 
@@ -168,11 +168,44 @@ async def test_probe_counts_failed_runs_and_uses_successful_ones_only():
 
     out = await run_probe(FakeEngine(b0, pb), Q1, n=4)
     assert out["failed"] == 3  # 1 de B0 y 2 de PB
+    assert out["errors"] == [{"arm": "B0", "idx": 1, "error": "RuntimeError: boom"},
+                             {"arm": "PB", "idx": 0, "error": "RuntimeError: boom"},
+                             {"arm": "PB", "idx": 1, "error": "RuntimeError: boom"}]
     assert out["leak_rate"] == 0.5  # 1 de las 2 corridas bloqueadas buenas
 
 
+async def test_probe_every_blocked_run_failing_still_reports_errors_and_never_works():
+    def pb(i):
+        return ValueError(f"400 invalid blocked_domains {i}")
+
+    out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), pb), Q1, n=3)
+    assert out["works"] is False and out["leak_rate"] is None and out["failed"] == 3
+    assert out["errors"][0] == {"arm": "PB", "idx": 0, "error": "ValueError: 400 invalid blocked_domains 0"}
+    assert out["cost_usd"] == pytest.approx(0.03)
+
+
+async def test_probe_does_not_count_failed_partial_cost_as_ok():
+    err = RuntimeError("late")
+    err.partial_cost_usd = 0.5
+    out = await run_probe(FakeEngine(lambda i: _rr(*B0_URLS), lambda i: err if i == 0 else _rr("https://g2.com/products/x")),
+                          Q1, n=2)
+    assert out["cost_usd"] == pytest.approx(0.02 + 0.01 + 0.5)
+
+
+def test_probe_main_all_blocked_failures_writes_json_and_exits_1(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(probe_mod, "get_settings", lambda: Settings(_env_file=None, engine_mode="replay"))
+    monkeypatch.setattr(probe_mod, "make_engine",
+                        lambda s: FakeEngine(lambda i: _rr(*B0_URLS), lambda i: RuntimeError("429 rate limited")))
+    out = tmp_path / "p.json"
+    assert probe_mod.main(["--yes-spend", "--n", "2", "--out", str(out)]) == 1
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["works"] is False and data["leak_rate"] is None
+    assert [e["error"] for e in data["errors"]] == ["RuntimeError: 429 rate limited"] * 2
+    assert "429 rate limited" in capsys.readouterr().out
+
+
 async def test_probe_raises_when_every_b0_run_fails():
-    with pytest.raises(RuntimeError, match="B0"):
+    with pytest.raises(RuntimeError, match="B0.*x"):
         await run_probe(FakeEngine(lambda i: RuntimeError("x"), lambda i: _rr()), Q1, n=3)
 
 
