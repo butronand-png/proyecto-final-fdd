@@ -1,6 +1,8 @@
 """Worker de arq: corre un experimento a la vez y reanuda los pendientes al arrancar."""
 from __future__ import annotations
 
+import logging
+
 from arq.connections import RedisSettings
 
 from app.config import get_settings
@@ -10,6 +12,8 @@ from app.limiter import RedisWindowLimiter
 from app.pipeline import run_experiment
 from app.queue import EXPERIMENT_JOB, job_id
 from app.store import Store, is_cancelled
+
+log = logging.getLogger(__name__)
 
 
 async def startup(ctx: dict) -> None:
@@ -59,14 +63,29 @@ async def experiment_job(ctx: dict, exp_id: int) -> str:
                 error=(f"Engine mode mismatch: the experiment was created in {exp['engine_mode']} mode "
                        f"and this worker runs in {worker_mode} mode."))
             return "mode_mismatch"
-        return await run_experiment(
-            exp_id,
-            store=store,
-            engine=ctx["engine"],
-            extractor=ctx["extractor"],
-            limiter=ctx["limiter"],
-            settings=ctx["settings"],
-        )
+        try:
+            return await run_experiment(
+                exp_id,
+                store=store,
+                engine=ctx["engine"],
+                extractor=ctx["extractor"],
+                limiter=ctx["limiter"],
+                settings=ctx["settings"],
+            )
+        except Exception as e:  # CancelledError no: tras un paro o un reinicio sigue `running` y se reanuda solo
+            await _record_failure(store, exp_id, e)
+            raise  # arq anota la falla con su traceback; el candado se suelta al salir del `async with`
+
+
+async def _record_failure(store: Store, exp_id: int, e: Exception) -> None:
+    """Deja en `error` con el motivo un experimento que falló sin que el pipeline lo esperara (diseño, sección 9):
+    arq no reintenta el trabajo, así que sin esto se quedaría `running`, sin motivo ni Resume en el admin, y el
+    siguiente arranque del worker lo reanudaría sin que nadie lo pida. Es un intento: si la base tampoco responde, se
+    queda como estaba. La página del cliente no muestra el motivo."""
+    try:
+        await store.set_status(exp_id, "error", error=f"Worker error: {type(e).__name__}: {e}"[:300])
+    except Exception:
+        log.warning("Could not record the failure of experiment %s", exp_id, exc_info=True)
 
 
 class WorkerSettings:

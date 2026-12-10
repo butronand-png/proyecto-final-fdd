@@ -1,11 +1,17 @@
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 
+import app.pipeline as pipeline
 import app.worker as w
+from app.limiter import NoopLimiter
 from app.queue import EXPERIMENT_JOB, job_id
 from app.store import CANCELLED
+from tests.test_pipeline import NeverExtractor, S, ScriptedEngine, _brands, _new
+from tests.test_web_admin import _app, _client, login
 
 
 class LockStore:
@@ -13,9 +19,13 @@ class LockStore:
         self.free = free
         self.exp = {"id": 7, "status": "queued", "engine_mode": "replay"} if exp is None else exp
         self.statuses = []
+        self.released = False
     @asynccontextmanager
     async def try_lock(self, exp_id):
-        yield self.free
+        try:
+            yield self.free
+        finally:
+            self.released = True
     async def get_experiment(self, exp_id): return self.exp or None
     async def set_status(self, exp_id, status, *, phase=None, error=None):
         self.statuses.append((exp_id, status, phase, error))
@@ -80,6 +90,109 @@ async def test_job_still_runs_an_experiment_with_another_error(calls):
     store = LockStore(True, exp={"id": 7, "status": "error", "error": "3 of 10 failed runs in baseline",
                                  "engine_mode": "live"})
     assert await w.experiment_job(_ctx(store, mode="live"), 7) == "done" and calls == [7]
+
+
+# --- M1: una excepción inesperada deja el experimento en error con el motivo (diseño, sección 9) ---
+# Sin esto, arq anota la falla y pasa al siguiente trabajo: el experimento se queda `running`, sin motivo ni Resume, y
+# el siguiente arranque del worker lo reanuda (y lo paga) sin que nadie lo pida.
+
+async def test_an_unexpected_error_is_recorded_and_raised_again(monkeypatch):
+    store = LockStore(True, exp={"id": 7, "status": "running", "engine_mode": "replay"})
+    async def broken(exp_id, **kw): raise ValueError("x" * 500)
+    monkeypatch.setattr(w, "run_experiment", broken)
+    with pytest.raises(ValueError):  # arq anota la falla con su traceback
+        await w.experiment_job(_ctx(store), 7)
+    assert store.statuses == [(7, "error", None, ("Worker error: ValueError: " + "x" * 500)[:300])]
+    assert store.released
+
+
+async def test_when_the_error_cannot_be_recorded_the_original_one_still_propagates(monkeypatch):
+    store = LockStore(True, exp={"id": 7, "status": "running", "engine_mode": "replay"})
+    async def db_down(*a, **k): raise psycopg.OperationalError("the connection is lost")
+    async def broken(exp_id, **kw): raise ValueError("bad report")
+    store.set_status = db_down
+    monkeypatch.setattr(w, "run_experiment", broken)
+    with pytest.raises(ValueError, match="bad report"):
+        await w.experiment_job(_ctx(store), 7)
+    assert store.released
+
+
+def _db_ctx(store, engine) -> dict:
+    return {"store": store, "settings": S(), "engine": engine, "extractor": NeverExtractor(), "limiter": NoopLimiter()}
+
+
+async def _lock_is_free(store, exp_id: int) -> bool:
+    async with store.try_lock(exp_id) as acquired:
+        return acquired
+
+
+@pytest.mark.db
+async def test_a_report_that_fails_leaves_the_experiment_in_error_with_resume_and_a_quiet_client_page(
+        store, tmp_path, monkeypatch):
+    eid = await _new(store)
+    def broken_report(*a, **k): raise ValueError("bad report")
+    monkeypatch.setattr(pipeline, "build_report", broken_report)
+    with pytest.raises(ValueError, match="bad report"):
+        await w.experiment_job(_db_ctx(store, ScriptedEngine(_brands)), eid)
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["phase"], e["error"]) == ("error", "report", "Worker error: ValueError: bad report")
+    assert await store.resumable_experiment_ids() == []  # espera a Resume: el siguiente arranque no lo corre solo
+    assert await _lock_is_free(store, eid)
+    async with _client(_app(store, tmp_path)) as c:
+        await login(c)
+        admin = (await c.get(f"/admin/experiments/{eid}")).text
+        client = (await c.get(f"/r/{e['public_token']}")).text
+    assert f'action="/admin/experiments/{eid}/resume"' in admin and "Worker error: ValueError: bad report" in admin
+    assert "This experiment stopped before finishing" in client
+    assert "bad report" not in client and "ValueError" not in client and "Worker error" not in client
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("broken", ["pending_runs", "finish_run"])
+async def test_a_store_error_mid_experiment_leaves_it_in_error(store, monkeypatch, broken):
+    eid = await _new(store)
+    lost = psycopg.OperationalError("the connection is lost")
+    if broken == "pending_runs":  # Postgres se reinicia justo cuando empiezan las intervenciones
+        real = store.pending_runs
+        async def flaky(exp_id, kinds, *a, **k):
+            if "source" in kinds:
+                raise lost
+            return await real(exp_id, kinds, *a, **k)
+        monkeypatch.setattr(store, "pending_runs", flaky)
+        phase = "interventions"
+    else:  # a media línea base no se puede guardar una corrida ni anotar su falla (R32): no se lanza nada más
+        async def down(*a, **k): raise lost
+        monkeypatch.setattr(store, "finish_run", down)
+        monkeypatch.setattr(store, "fail_run", down)
+        phase = "baseline"
+    with pytest.raises(psycopg.OperationalError):
+        await w.experiment_job(_db_ctx(store, ScriptedEngine(_brands)), eid)
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["phase"], e["error"]) == (
+        "error", phase, "Worker error: OperationalError: the connection is lost")
+    assert await store.resumable_experiment_ids() == [] and await _lock_is_free(store, eid)
+
+
+@pytest.mark.db
+async def test_a_stop_leaves_the_experiment_running_so_the_next_start_resumes_it(store):
+    # `docker compose stop worker` o un reinicio cancelan el trabajo (CancelledError): no es una falla del
+    # experimento, así que sigue `running` y el siguiente arranque lo reanuda (Review Focus 4).
+    eid = await _new(store)
+    started = asyncio.Event()
+
+    class Hanging(ScriptedEngine):
+        async def run(self, req):
+            started.set()
+            await asyncio.Event().wait()  # una llamada a la API que no termina antes del paro
+
+    job = asyncio.create_task(w.experiment_job(_db_ctx(store, Hanging(_brands)), eid))
+    await started.wait()
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    e = await store.get_experiment(eid)
+    assert (e["status"], e["phase"], e["error"]) == ("running", "baseline", None)
+    assert await store.resumable_experiment_ids() == [eid] and await _lock_is_free(store, eid)
 
 
 def test_the_queue_uses_the_worker_function_name_and_job_id():
