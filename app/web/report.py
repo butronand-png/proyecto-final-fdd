@@ -91,6 +91,8 @@ def report_view(exp: dict, report: dict) -> dict[str, Any]:
         "headline": headline(report, subject),
         "sources_hint": sources_hint(subject),
         "brands": [_brand_row(b, names, competitors, study) for b in report["brands"]],
+        "retrieval": {s["source"]: retrieval_note(s["freq_rank"], s["freq_tied"], s["b0_runs"], report["n_b0"])
+                      for s in report["sources"]},
         "placebo_line": placebo_line(report["placebos"], subject),
         "freq_vs_cause": freq_vs_cause(report["freq_vs_causal"], subject),
         "dose": dose,
@@ -156,24 +158,43 @@ def placebo_line(placebos: list[dict], subject: str | None = None) -> str | None
             f"by {listed}.")
 
 
+def retrieval_note(rank: int | None, tied: bool, runs: int, n_b0: int) -> str:
+    """El lugar de una fuente por frecuencia en B0 y en cuántas corridas salió (R88): "Retrieved in baseline: #1
+    (tied), in 60 of 60 runs"; "not retrieved in baseline" (spec 19.4) si ninguna corrida la recuperó."""
+    if rank is None:
+        return "not retrieved in baseline"
+    return f"Retrieved in baseline: #{rank}{' (tied)' if tied else ''}, in {runs} of {n_b0} runs"
+
+
+# Por qué no hay Spearman (S10, R88), con la razón que tiene el código.
+NO_SPEARMAN = {
+    "fewer_than_3": "Fewer than 3 tested sources were retrieved in the baseline and have a measured effect, so "
+                    "frequency and effect can't be compared.",
+    "equal_retrieval": "The tested sources Claude retrieved in the baseline were all retrieved in the same number of "
+                       "runs, so frequency and effect can't be compared.",
+    "equal_effects": "The tested sources Claude retrieved in the baseline all had the same measured effect, so "
+                     "frequency and effect can't be compared.",
+}
+
+
 def freq_vs_cause(fvc: dict, subject: str | None = None) -> str:
-    """La fuente que más movió la tasa y su lugar por frecuencia en B0, y el Spearman siempre que lo hay (spec 19.4:
-    con al menos 3 fuentes recuperadas en B0), aunque ninguna fuente haya movido la tasa (R64)."""
+    """La fuente que más movió la tasa y su lugar por frecuencia en B0 (compartido si empata, R88), y el Spearman
+    siempre que lo hay (spec 19.4: con al menos 3 fuentes recuperadas en B0), aunque ninguna fuente haya movido la
+    tasa (R64); si no lo hay, por qué."""
     whose = _whose(subject)
     top, spearman = fvc["top_causal"], fvc["spearman"]
     if top is not None:
         rank = fvc["top_causal_freq_rank"]
-        where = (f"it was #{rank} by how often Claude retrieved it in the baseline" if rank is not None
+        place = f"tied for #{rank}" if fvc["top_causal_freq_tied"] else f"#{rank}"
+        where = (f"it was {place} by how often Claude retrieved it in the baseline" if rank is not None
                  else "it was not retrieved in the baseline")
         text = f"{top} moved {whose} rate the most; {where}."
-    elif spearman is not None:
-        text = f"No source moved {whose} rate detectably at this sample size."
     else:
-        return f"No source moved {whose} rate detectably, so frequency and effect can't be compared yet."
-    if spearman is not None:
-        text += (" Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a "
-                 f"Spearman correlation of {rho(spearman)}.")
-    return text
+        text = f"No source moved {whose} rate detectably at this sample size."
+    if spearman is None:
+        return f"{text} {NO_SPEARMAN[fvc['spearman_none']]}"
+    return (f"{text} Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a "
+            f"Spearman correlation of {rho(spearman)}.")
 
 
 def _brand_names(exp: dict, report: dict, study: bool) -> tuple[dict[str, str], set[str]]:

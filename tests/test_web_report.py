@@ -24,7 +24,7 @@ from app.report import build_report
 from app.web.main import WEB_DIR, create_app
 from app.web.report import freq_vs_cause, is_study
 from app.web.security import MemoryHits
-from tests.test_report import EXP, run, scenario, with_raws
+from tests.test_report import DAY1, EXP, _study_ties, run, scenario, with_raws
 
 PW = "report page test password"
 NOTICES = (
@@ -44,7 +44,13 @@ ROUNDING = ("Rates and effects are rounded separately, so an effect can differ b
             "rates shown.")
 SPEARMAN = ("Across the sources Claude retrieved in the baseline, retrieval frequency and effect size had a Spearman "
             "correlation of {}.")
-NOTHING_TO_COMPARE = "No source moved your rate detectably, so frequency and effect can't be compared yet."
+# Por qué no hay Spearman (S10, R88): menos de 3 fuentes recuperadas y medidas, o rangos constantes de un lado.
+NOTHING_TO_COMPARE = ("Fewer than 3 tested sources were retrieved in the baseline and have a measured effect, so "
+                      "frequency and effect can't be compared.")
+SAME_RETRIEVAL = ("The tested sources Claude retrieved in the baseline were all retrieved in the same number of runs, "
+                  "so frequency and effect can't be compared.")
+SAME_EFFECT = ("The tested sources Claude retrieved in the baseline all had the same measured effect, so frequency and "
+               "effect can't be compared.")
 NO_REFERRER = '<meta name="referrer" content="no-referrer">'
 DOSE_DATA = re.compile(r'<script type="application/json" id="dose-data">(.*?)</script>', re.S)
 # Un estudio en el que ninguna fuente mueve la tasa del líder: cada brazo recomienda a hubspot casi tanto como B0
@@ -219,9 +225,10 @@ async def test_sources_table_and_placebo_line(store, tmp_path):
     # etiqueta y el efecto sin desplazar la tabla.
     assert "Source Rate without it Effect" in rows
     assert [row for row in rows if row.split()[0].endswith((".com", ".example"))] == [
-        "g2.com Retrieved in baseline: #1 Moves your rate 13% −69 pts [−81, −47] pts",
-        "capterra.com Retrieved in baseline: #3 Possible effect 63% −19 pts [−39, +2] pts",
-        "reddit.com Retrieved in baseline: #2 No detectable effect at this sample size 80% −3 pts [−22, +15] pts",
+        "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves your rate 13% −69 pts [−81, −47] pts",
+        "capterra.com Retrieved in baseline: #3, in 10 of 40 runs Possible effect 63% −19 pts [−39, +2] pts",
+        "reddit.com Retrieved in baseline: #2, in 20 of 40 runs No detectable effect at this sample size 80% −3 pts "
+        "[−22, +15] pts",
         "nobody.example not retrieved in baseline No detectable effect at this sample size 83% +1 pt [−18, +18] pts",
     ]
     # Un dominio largo se parte solo después de sus puntos, para no ensanchar la tabla en un teléfono.
@@ -300,7 +307,8 @@ async def test_one_placebo_and_no_source_arms(store, tmp_path):
     assert "No source arms were run for this question." in text and ROUNDING not in text
     assert ("Placebo arms (domains Claude did not retrieve for this question) changed your rate by "
             "+1 pt (PL:placebo-a.com).") in text
-    assert NONE_MOVED in text and NOTHING_TO_COMPARE in text
+    assert NONE_MOVED in text
+    assert f"No source moved your rate detectably at this sample size. {NOTHING_TO_COMPARE}" in text
 
 
 @pytest.mark.db
@@ -316,16 +324,25 @@ async def test_a_placebo_without_ok_runs_shows_no_data(store, tmp_path):
 
 
 def test_frequency_sentence_branches_name_the_brand_in_study_mode():
-    def fvc(top: str | None, rank: int | None, spearman: float | None) -> dict:
-        return {"top_causal": top, "top_causal_freq_rank": rank, "spearman": spearman}
+    def fvc(top: str | None, rank: int | None, spearman: float | None, why: str | None = None,
+            tied: bool = False) -> dict:
+        return {"top_causal": top, "top_causal_freq_rank": rank, "top_causal_freq_tied": tied, "spearman": spearman,
+                "spearman_none": why}
 
-    assert freq_vs_cause(fvc(None, None, None)) == NOTHING_TO_COMPARE
-    assert freq_vs_cause(fvc(None, None, None), "HubSpot") == (
-        "No source moved HubSpot's rate detectably, so frequency and effect can't be compared yet.")
+    none_moved = "No source moved your rate detectably at this sample size. "
+    assert freq_vs_cause(fvc(None, None, None, "fewer_than_3")) == none_moved + NOTHING_TO_COMPARE
+    assert freq_vs_cause(fvc(None, None, None, "equal_retrieval")) == none_moved + SAME_RETRIEVAL
+    assert freq_vs_cause(fvc(None, None, None, "equal_effects")) == none_moved + SAME_EFFECT
+    assert freq_vs_cause(fvc(None, None, None, "fewer_than_3"), "HubSpot") == (
+        "No source moved HubSpot's rate detectably at this sample size. " + NOTHING_TO_COMPARE)
     assert freq_vs_cause(fvc(None, None, 0.4), "HubSpot") == (
         "No source moved HubSpot's rate detectably at this sample size. " + SPEARMAN.format("0.40"))
-    assert freq_vs_cause(fvc("g2.com", 2, None), "HubSpot") == (
-        "g2.com moved HubSpot's rate the most; it was #2 by how often Claude retrieved it in the baseline.")
+    assert freq_vs_cause(fvc("g2.com", 2, None, "fewer_than_3"), "HubSpot") == (
+        "g2.com moved HubSpot's rate the most; it was #2 by how often Claude retrieved it in the baseline. "
+        + NOTHING_TO_COMPARE)
+    assert freq_vs_cause(fvc("g2.com", 1, None, "equal_retrieval", tied=True), "HubSpot") == (
+        "g2.com moved HubSpot's rate the most; it was tied for #1 by how often Claude retrieved it in the baseline. "
+        + SAME_RETRIEVAL)
     assert freq_vs_cause(fvc("g2.com", None, -0.004)) == (
         "g2.com moved your rate the most; it was not retrieved in the baseline. " + SPEARMAN.format("0.00"))
 
@@ -351,8 +368,9 @@ async def test_brand_absent_from_the_baseline(store, tmp_path):
     page = html.unescape((await _get(store, tmp_path, f"/r/{token}")).text)
     notice = "Claude did not recommend Pipedrive in the baseline runs."  # la marca como se escribió
     assert NONE_MOVED in page and notice in page and page.index(NONE_MOVED) < page.index(notice)
-    # Sin fuente que mueva la tasa y sin Spearman (todos los efectos son 0): no hay nada que comparar.
-    assert NOTHING_TO_COMPARE in page and "Spearman" not in page
+    # Sin fuente que mueva la tasa y sin Spearman: todos los efectos son 0, y la frase lo dice (S10).
+    assert f"No source moved your rate detectably at this sample size. {SAME_EFFECT}" in page
+    assert "Spearman" not in page and NOTHING_TO_COMPARE not in page
     assert "fell from" not in page
 
 
@@ -380,6 +398,22 @@ async def test_a_source_arm_without_ok_runs_shows_no_data_and_no_verdict(store, 
 
 
 @pytest.mark.db
+async def test_sources_retrieved_in_every_baseline_run_share_first_place_on_the_page(store, tmp_path):
+    # S1: como en la pregunta 1 del día 1, las 5 fuentes del estudio salen en las 60 corridas de B0. La página no
+    # presenta el orden alfabético como frecuencia: todas son "#1 (tied)", y el Spearman no existe, con su razón.
+    report = _study_ties(dict(zip(DAY1[:5], (22, 20, 23, 15, 21))), [list(DAY1)] * 60)
+    _, token = await _experiment(store, {**EXP, "brand": "hubspot", "sources": [], "competitors": []}, report=report)
+    page = (await _get(store, tmp_path, f"/r/{token}")).text
+    sources = [row for row in _rows(page) if row.split()[0] in DAY1]
+    assert len(sources) == 5 and all(" Retrieved in baseline: #1 (tied), in 60 of 60 runs " in row for row in sources)
+    assert ("fluidcrm.io Retrieved in baseline: #1 (tied), in 60 of 60 runs Moves the leader's rate 50% −30 pts "
+            "[−49, −9] pts") in sources
+    assert ("fluidcrm.io moved hubspot's rate the most; it was tied for #1 by how often Claude retrieved it in the "
+            "baseline. " + SAME_RETRIEVAL) in _visible(page)
+    assert "Spearman" not in page
+
+
+@pytest.mark.db
 async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     # Modo estudio: sin marca ni fuentes; el pipeline deja como marca la más recomendada en B0 (aquí ya puesta).
     # En las fuentes del escenario nadie recomienda a hubspot, así que todas mueven su tasa.
@@ -395,7 +429,8 @@ async def test_study_mode_names_the_analyzed_brand(store, tmp_path):
     assert "hubspot's recommendation rate fell from 95% to 0% when capterra.com was blocked." in text
     assert ("hubspot's recommendation rate with each source blocked, and the effect: that rate minus hubspot's "
             "baseline rate, in percentage points, with a 95% interval.") in text
-    assert "g2.com Retrieved in baseline: #1 Moves the leader's rate 0% −95 pts [−99, −79] pts" in _rows(page)
+    assert "g2.com Retrieved in baseline: #1, in 30 of 40 runs Moves the leader's rate 0% −95 pts [−99, −79] pts" in (
+        _rows(page))
     assert ("Placebo arms (domains Claude did not retrieve for this question) changed hubspot's rate by "
             "−95 pts (PL:placebo-a.com) and −95 pts (P16).") in text
     assert ("capterra.com moved hubspot's rate the most; it was #3 by how often Claude retrieved it in the "

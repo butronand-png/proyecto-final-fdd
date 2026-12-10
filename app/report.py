@@ -24,6 +24,7 @@ DIFF_THRESHOLD = 0.10
 LEAK_ALERT = 0.02
 TRUNCATED_ALERT = 0.05
 EPS = 1e-9  # misma tolerancia que `pct`
+DIGITS = 9  # |diff| se compara redondeado: k/30 − k0/60 de signo contrario difiere a veces solo en el último bit
 
 
 def pct(x: float) -> str:
@@ -127,26 +128,44 @@ def _effect(k: int, n: int, k0: int, n0: int) -> dict:
             "p": float(fisher_two_sided(k, n - k, k0, n0 - k0))}
 
 
+def _b0_runs(source: str, b0_ok: list[dict]) -> int:
+    """Corridas ok de B0 con algún resultado dentro de `source` (R87), con la regla con la que su brazo la bloquea
+    (`is_blocked`): un dominio cuenta él y sus subdominios; una página o un subdominio, solo sus propias URLs."""
+    return sum(1 for r in b0_ok if any(is_blocked(x["url"], [source]) for x in r.get("results") or []))
+
+
+def _place(source: str, runs: int, counts: list[tuple[str, int]]) -> tuple[int | None, bool]:
+    """El lugar por frecuencia en B0 (R88), entre los dominios que recuperó B0 (`domain_frequency`): 1 más los que
+    salieron en más corridas, así que los empates comparten lugar; y si otro dominio salió en las mismas. El dominio
+    registrable de la fuente no cuenta como otro: una página que es todo lo que se recuperó de su dominio no empata
+    consigo misma. (None, False) si B0 no la recuperó."""
+    if not runs:
+        return None, False
+    own = registrable_domain(source)
+    return 1 + sum(1 for _, c in counts if c > runs), any(c == runs for d, c in counts if d != own)
+
+
 def _sources(arms: dict[str, list[dict]], b0_ok: list[dict], target: str, aliases: AliasMap) -> list[dict]:
     k0, n0 = _count(b0_ok, target, aliases)
-    freq = [d for d, _ in domain_frequency([{x["domain"] for x in r.get("results") or []} for r in b0_ok])]
+    counts = domain_frequency([{x["domain"] for x in r.get("results") or []} for r in b0_ok])
     rows = []
     for code, arm_runs in arms.items():
         if arm_runs[0]["kind"] != "source":
             continue
         source = arm_runs[0]["target"]
-        dom = registrable_domain(source)
-        rank = freq.index(dom) + 1 if dom in freq else None
+        runs = _b0_runs(source, b0_ok)
+        rank, tied = _place(source, runs, counts)
         k, n = _count(_ok(arm_runs), target, aliases)
-        rows.append({"source": source, "freq_rank": rank, "retrieved_in_b0": rank is not None,
-                     **_effect(k, n, k0, n0), "q": None, "label": LABEL_NONE, "leak_rate": _leak_rate(arm_runs)})
+        rows.append({"source": source, "freq_rank": rank, "freq_tied": tied, "b0_runs": runs,
+                     "retrieved_in_b0": runs > 0, **_effect(k, n, k0, n0), "q": None, "label": LABEL_NONE,
+                     "leak_rate": _leak_rate(arm_runs)})
     with_data = [r for r in rows if r["p"] is not None]
     for r, q in zip(with_data, benjamini_hochberg([r["p"] for r in with_data])):
         r["q"] = float(q)
         r["label"] = _label(r["q"], r["diff"])
     rows.sort(key=lambda r: (r["q"] if r["q"] is not None else 2, r["diff"] if r["diff"] is not None else 0))
-    return [{k: r[k] for k in ("source", "freq_rank", "retrieved_in_b0", "n", "rate", "lo", "hi", "diff", "diff_lo",
-                               "diff_hi", "p", "q", "label", "leak_rate")} for r in rows]
+    return [{k: r[k] for k in ("source", "freq_rank", "freq_tied", "b0_runs", "retrieved_in_b0", "n", "rate", "lo",
+                               "hi", "diff", "diff_lo", "diff_hi", "p", "q", "label", "leak_rate")} for r in rows]
 
 
 def _placebos(arms: dict[str, list[dict]], b0_ok: list[dict], target: str, aliases: AliasMap) -> list[dict]:
@@ -180,15 +199,26 @@ def _dose(arms: dict[str, list[dict]], b0_ok: list[dict], target: str, leader: s
 
 
 def _freq_vs_causal(sources: list[dict]) -> dict:
-    ranked = [s for s in sources if s["freq_rank"] is not None and s["diff"] is not None]
-    rho = None
-    if len(ranked) >= 3:
-        value = spearman([-s["freq_rank"] for s in ranked], [abs(s["diff"]) for s in ranked])
-        rho = None if math.isnan(value) else float(value)
+    """El Spearman entre las corridas de B0 que recuperaron cada fuente y |diff| redondeado a `DIGITS` (R88): los
+    empates de cualquiera de los dos lados llevan el rango promedio. Entran las fuentes recuperadas en B0 con efecto
+    medido. Si es None, `spearman_none` dice por qué: menos de 3 fuentes, todas recuperadas en las mismas corridas o
+    todas con el mismo efecto."""
+    ranked = [s for s in sources if s["b0_runs"] and s["diff"] is not None]
+    runs, sizes = [s["b0_runs"] for s in ranked], [round(abs(s["diff"]), DIGITS) for s in ranked]
+    rho, why = None, None
+    if len(ranked) < 3:
+        why = "fewer_than_3"
+    elif len(set(runs)) == 1:
+        why = "equal_retrieval"
+    elif len(set(sizes)) == 1:
+        why = "equal_effects"
+    else:
+        rho = float(spearman(runs, sizes))
     sig = [s for s in sources if s["q"] is not None and s["q"] < Q_THRESHOLD]
     top = min(sig, key=lambda s: (-abs(s["diff"]), s["source"])) if sig else None
-    return {"spearman": rho, "top_causal": top["source"] if top else None,
-            "top_causal_freq_rank": top["freq_rank"] if top else None}
+    return {"spearman": rho, "spearman_none": why, "top_causal": top["source"] if top else None,
+            "top_causal_freq_rank": top["freq_rank"] if top else None,
+            "top_causal_freq_tied": top["freq_tied"] if top else False}
 
 
 def _quality(arms: dict[str, list[dict]], runs: list[dict]) -> dict:
@@ -233,6 +263,7 @@ def build_report(exp: dict, runs: list[dict], *, aliases: AliasMap) -> dict:
         "date": exp["created_at"].date().isoformat(),
         "n_runs": len(_ok(runs)),
         "notes": exp.get("notes") or [],
+        "n_b0": len(b0_ok),
         "brand_absent": k0 == 0,
         "brands": brands,
         "sources": sources,

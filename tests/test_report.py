@@ -1,13 +1,16 @@
 import csv
 import io
 import json
+import math
 from datetime import datetime, timezone
 
 import pytest
 
+from app.domains import registrable_domain
 from app.extract import AliasMap
 from app.report import (LABEL_MOVES, LABEL_NONE, LABEL_POSSIBLE, RUNS_CSV_COLUMNS, _label, build_report, leader_brand,
                         pct, runs_csv)
+from app.stats import spearman
 
 
 def run(code, kind, i, brands, domains=(), target=None, dose=None, search=True, stop="end_turn", blocked=()):
@@ -87,7 +90,11 @@ def test_dose_curve_trend():
 
 def test_freq_vs_causal_placebos_quality():
     r = build_report(EXP, scenario(), aliases=AL)
-    assert r["freq_vs_causal"] == {"spearman": pytest.approx(0.5), "top_causal": "g2.com", "top_causal_freq_rank": 1}
+    assert r["freq_vs_causal"] == {"spearman": pytest.approx(0.5), "spearman_none": None, "top_causal": "g2.com",
+                                   "top_causal_freq_rank": 1, "top_causal_freq_tied": False}
+    s = {x["source"]: x for x in r["sources"]}  # las corridas de B0 que recuperaron cada fuente, de 40
+    assert [s[k]["b0_runs"] for k in ("g2.com", "reddit.com", "capterra.com", "nobody.example")] == [30, 20, 10, 0]
+    assert r["n_b0"] == 40 and not any(x["freq_tied"] for x in r["sources"])
     pl = {p["arm"]: p for p in r["placebos"]}
     assert pl["PL:placebo-a.com"]["diff"] == pytest.approx(0.0083, abs=1e-4)
     assert pl["P16"]["diff"] == pytest.approx(-0.025, abs=1e-4)
@@ -193,6 +200,119 @@ def test_study_mode_source_target_ip_or_underscore_does_not_crash():
     r = build_report({**EXP, "sources": []}, rs, aliases=AL)
     s = {x["source"]: x for x in r["sources"]}
     assert r["mode"] == "study" and s["192.168.0.1"]["n"] == 5 and s["foo_bar.example.com"]["freq_rank"] is None
+
+
+# --- frecuencia de recuperación en B0 (R87, R88) ---
+
+def _b0(urls_per_run: list[list[str]], k0: int) -> list[dict]:
+    """Un B0 con las URLs de cada corrida; monday se recomienda en las primeras `k0`."""
+    return [run("B0", "baseline", i, ["monday"] if i < k0 else [], dose=0) | {
+        "results": [{"url": u, "domain": registrable_domain(u)} for u in urls]} for i, urls in enumerate(urls_per_run)]
+
+
+def _src(source: str, k: int, n: int = 30) -> list[dict]:
+    return [run(f"SRC:{source}", "source", i, ["monday"] if i < k else [], target=source, blocked=[source])
+            for i in range(n)]
+
+
+def test_a_page_or_subdomain_source_counts_only_the_runs_that_retrieved_it():
+    # S2: B0 recupera www.hubspot.com/pricing en 40 corridas y www.g2.com/categories/crm en 50; ni el blog ni la página
+    # de G2 aparecen. Ninguna hereda el lugar de su dominio registrable: las dos dicen "not retrieved in baseline".
+    urls = [["https://www.hubspot.com/pricing"] * (i < 40) + ["https://www.g2.com/categories/crm"] * (i < 50)
+            for i in range(60)]
+    sources = ["blog.hubspot.com", "g2.com/products/acme/reviews"]
+    exp = {**EXP, "sources": sources}
+    r = build_report(exp, _b0(urls, 30) + _src(sources[0], 14) + _src(sources[1], 2), aliases=AL)
+    s = {x["source"]: x for x in r["sources"]}
+    for name in sources:
+        assert (s[name]["b0_runs"], s[name]["freq_rank"], s[name]["freq_tied"], s[name]["retrieved_in_b0"]) == (
+            0, None, False, False), name
+    assert r["n_b0"] == 60
+    # Una URL dentro de la página sí cuenta, con www., una diagonal al final y una query: 5 corridas, detrás de g2.com
+    # (50) y de hubspot.com (41 con la corrida del blog).
+    for i in range(5):
+        urls[i].append("https://www.g2.com/products/acme/reviews/?page=2")
+    urls[59].append("https://blog.hubspot.com/sales/best-crm")  # una corrida sin otra URL de hubspot.com
+    r = build_report(exp, _b0(urls, 30) + _src(sources[0], 14) + _src(sources[1], 2), aliases=AL)
+    s = {x["source"]: x for x in r["sources"]}
+    assert (s["g2.com/products/acme/reviews"]["b0_runs"], s["g2.com/products/acme/reviews"]["freq_rank"]) == (5, 3)
+    assert (s["blog.hubspot.com"]["b0_runs"], s["blog.hubspot.com"]["freq_rank"]) == (1, 3)
+    assert s["blog.hubspot.com"]["retrieved_in_b0"] and not s["blog.hubspot.com"]["freq_tied"]
+
+
+def test_a_page_retrieved_as_often_as_its_own_domain_is_not_tied_with_it():
+    # Todas las URLs de g2.com en B0 son la página: g2.com y la página tienen 50 corridas. Su propio dominio no es otra
+    # fuente, así que la página es #1 sin "(tied)"; reddit.com, con las mismas 50, sí empata.
+    urls = [["https://www.g2.com/products/acme/reviews"] * (i < 50) for i in range(60)]
+    exp = {**EXP, "sources": ["g2.com/products/acme/reviews"]}
+    r = build_report(exp, _b0(urls, 30) + _src("g2.com/products/acme/reviews", 2), aliases=AL)
+    page = r["sources"][0]
+    assert (page["b0_runs"], page["freq_rank"], page["freq_tied"]) == (50, 1, False)
+    for i in range(50):
+        urls[i].append("https://www.reddit.com/r/crm")
+    page = build_report(exp, _b0(urls, 30) + _src("g2.com/products/acme/reviews", 2), aliases=AL)["sources"][0]
+    assert (page["b0_runs"], page["freq_rank"], page["freq_tied"]) == (50, 1, True)
+
+
+# El B0 de la pregunta 1 del día 1: seis dominios en todas las corridas. El modo estudio bloquea los 5 primeros por
+# orden alfabético; fluidcrm.io tiene el mayor efecto.
+DAY1 = ("amworldgroup.com", "bestcrmforconsultants.com", "crmcompared.com", "fluidcrm.io", "nethunt.com",
+        "productive.io")
+
+
+def _study_ties(ks: dict[str, int], b0_domains: list[list[str]]) -> dict:
+    """Un reporte de estudio: B0 de 60 corridas con los dominios de `b0_domains` (hubspot en 48) y un brazo de 30 por
+    fuente de `ks`, con hubspot en las primeras ks[fuente]."""
+    rs = [run("B0", "baseline", i, ["hubspot"] if i < 48 else [], doms, dose=0) for i, doms in enumerate(b0_domains)]
+    for source, k in ks.items():
+        rs += [run(f"SRC:{source}", "source", i, ["hubspot"] if i < k else [], target=source, blocked=[source])
+               for i in range(30)]
+    exp = {**EXP, "brand": "hubspot", "sources": [], "competitors": []}
+    return build_report(exp, rs, aliases=AliasMap.for_experiment("hubspot", [], []))
+
+
+def test_sources_retrieved_in_every_baseline_run_share_first_place_and_have_no_spearman():
+    # S1: el orden alfabético no es frecuencia. Las 5 fuentes salen en las 60 corridas: todas #1 (tied), y el Spearman
+    # no existe porque las frecuencias son constantes.
+    r = _study_ties(dict(zip(DAY1[:5], (22, 20, 23, 15, 21))), [list(DAY1)] * 60)
+    assert [(s["source"], s["b0_runs"], s["freq_rank"], s["freq_tied"]) for s in
+            sorted(r["sources"], key=lambda s: s["source"])] == [(d, 60, 1, True) for d in DAY1[:5]]
+    fvc = r["freq_vs_causal"]
+    assert (fvc["spearman"], fvc["spearman_none"]) == (None, "equal_retrieval")
+    assert (fvc["top_causal"], fvc["top_causal_freq_rank"], fvc["top_causal_freq_tied"]) == ("fluidcrm.io", 1, True)
+
+
+def test_a_place_is_one_plus_the_domains_retrieved_in_more_runs():
+    # a y b empatan en 60, c tiene 50 y otro dominio que no se probó también 50; d y e, 45 y 40, quedan detrás de 4 y
+    # de 5 dominios. El Spearman promedia los rangos empatados (de las frecuencias y de los efectos) en vez de
+    # ordenarlos por nombre o por el último bit.
+    names = ("a.com", "b.com", "c.com", "d.com", "e.com")
+    b0 = [[d for d, m in zip((*names, "other.com"), (60, 60, 50, 45, 40, 50)) if i < m] for i in range(60)]
+    r = _study_ties(dict(zip(names, (24, 15, 24, 25, 23))), b0)  # efectos 0, −30, 0, +3.3 y −3.3 puntos
+    s = {x["source"]: x for x in r["sources"]}
+    assert [(s[n]["b0_runs"], s[n]["freq_rank"], s[n]["freq_tied"]) for n in names] == [
+        (60, 1, True), (60, 1, True), (50, 3, True), (45, 5, False), (40, 6, False)]
+    assert r["freq_vs_causal"]["spearman"] == pytest.approx(spearman([60, 60, 50, 45, 40],
+                                                                     [0.0, 0.3, 0.0, 1 / 30, 1 / 30]))
+
+
+def test_spearman_ranks_equal_effects_of_opposite_sign_as_a_tie():
+    # S5: con B0 en 48 de 60, 30 y 18 de 30 dan +20 y −20 puntos, que en flotantes difieren en el último bit. Con el
+    # empate promediado el Spearman es −0.87 (−√3/2), cambie o no cuál de las dos se recuperó más.
+    b0 = [[d for d, m in (("a.com", 60), ("b.com", 55), ("c.com", 50)) if i < m] for i in range(60)]
+    for first, second in ((30, 18), (18, 30)):
+        r = _study_ties({"a.com": first, "b.com": second, "c.com": 9}, b0)
+        assert r["freq_vs_causal"]["spearman"] == pytest.approx(-math.sqrt(3) / 2)
+
+
+def test_spearman_without_three_retrieved_sources_or_with_equal_effects_says_why():
+    b0 = [[d for d, m in (("a.com", 60), ("b.com", 55), ("c.com", 50)) if i < m] for i in range(60)]
+    fvc = _study_ties({"a.com": 20, "b.com": 25}, b0)["freq_vs_causal"]
+    assert (fvc["spearman"], fvc["spearman_none"]) == (None, "fewer_than_3")
+    fvc = _study_ties({"a.com": 24, "b.com": 24, "c.com": 24}, b0)["freq_vs_causal"]  # el mismo efecto: 0 puntos
+    assert (fvc["spearman"], fvc["spearman_none"]) == (None, "equal_effects")
+    fvc = build_report(EXP, scenario(), aliases=AL)["freq_vs_causal"]
+    assert (fvc["spearman"], fvc["spearman_none"]) == (pytest.approx(0.5), None)
 
 
 def test_leader_brand_tie_and_none():
