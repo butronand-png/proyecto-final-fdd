@@ -288,7 +288,7 @@ How the project uses each unit of Fuentes de Datos (ITAM, fall 2026):
 ## Limits
 
 - It measures only Claude Haiku 5.5 through the API with web search, not the Claude apps or other AI assistants. A result for one model says little about another.
-- With 30 runs per arm, only effects of about 30 points are reliably detectable. A smaller effect can be real and still not show.
+- With 30 runs per arm only large effects show: a 30-point change is detected roughly 6 to 9 times in 10, depending on the baseline rate and on how many sources are tested. A smaller effect can be real and still not show.
 - Blocking a path (a source given as `host/path`) is still being verified with `scripts.probe_path_blocking`. Meanwhile every report measures the leaks in each arm and raises an alert above 2%.
 - Answers change over time, so a measurement describes the day it was made.
 - Brand extraction is itself a model call, checked against hand labels (target: F1 ≥ 0.9). The labeling sample interleaves the arms within each question, so rare arms are over-represented, and the F1 isn't weighted by how often each arm occurs.
@@ -318,4 +318,4 @@ Proyecto final de Fuentes de Datos (ITAM, otoño 2026). Es una app web que mide 
 - **Datos y licencias:** el código es MIT y nuestras mediciones son CC BY 4.0. Los títulos, URLs y fragmentos de terceros quedan excluidos.
 - **Temas del curso:** la tabla "Course topics" ubica los 11 temas en el código. Por ejemplo: el pipeline en las fases del experimento, bash en los scripts de respaldo y purga, expresiones regulares en la validación de fuentes y correos, contenedores con Docker Compose, APIs con la API de Claude y su búsqueda web, y concurrencia con asyncio, el semáforo, el limitador de tasa y el worker.
 - **Equipo:** André Butrón construye. Emiliano Millán etiqueta la muestra de extracción, revisa los alias de las marcas y abre issues. La evidencia está en `data/labels/` y en los issues de GitHub.
-- **Límites:** solo mide Claude Haiku 5.5 por la API, no las apps. Con 30 corridas por brazo se detectan efectos de unos 30 puntos. El bloqueo por ruta sigue en verificación. Las mediciones cambian con el tiempo.
+- **Límites:** solo mide Claude Haiku 5.5 por la API, no las apps. Con 30 corridas por brazo solo se ven los efectos grandes: un cambio de 30 puntos se detecta de 6 a 9 veces de cada 10, según la tasa base y cuántas fuentes se prueben. El bloqueo por ruta sigue en verificación. Las mediciones cambian con el tiempo.

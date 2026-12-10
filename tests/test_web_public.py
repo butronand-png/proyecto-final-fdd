@@ -117,7 +117,7 @@ async def test_methodology_follows_the_design():
     text = html.unescape(r.text)
     for needle in ("B0", "SB", "D2", "D4", "D8", "D16", "P16", "PL:", "SRC:", "Wilson", "Newcombe", "Fisher",
                    "Benjamini-Hochberg", "Cochran-Armitage", "Moves your rate", "Possible effect",
-                   "No detectable effect at this sample size", "Claude Haiku 5.5", "about 30 points",
+                   "No detectable effect at this sample size", "Claude Haiku 5.5", "6 to 9 times in 10",
                    "g2.com/categories/crm", "2%", "leak", *NOTICES,
                    "In the public study the analyzed brand is the leader, so the first label reads "
                    "“Moves the leader's rate”."):
@@ -190,6 +190,56 @@ async def test_methodology_arm_sizes_come_from_the_settings(n_b0, n_sb, n_arm):
     assert f"With 10 sources an experiment has {full} runs." in text
     assert f"The public study, which has no customer sources, has {study}." in text
     assert f"With {n_arm} runs per arm" in text  # la sección de límites tampoco fija el tamaño
+
+
+async def test_methodology_says_how_retrieval_ties_placebos_labels_and_power_work():
+    async with _client(_app()) as c:
+        r = await c.get("/methodology")
+    text = " ".join(html.unescape(r.text).split())
+    for needle in (
+        # S1 y S5 (R88): la frecuencia es un conteo de corridas de B0, con lugares compartidos y empates por nombre.
+        "In the public study, one arm for each of the 5 domains Claude retrieved in the most B0 runs.",
+        "The 2, 4, 8 and 16 domains Claude retrieved in the most B0 runs.",
+        "How often Claude retrieved a domain is the number of successful B0 runs with a search result from it, its "
+        "subdomains included. Domains retrieved in the same number of runs are taken in alphabetical order, so in the "
+        "public study a domain that was not tested may have been retrieved as often as one that was.",
+        "each tested source is placed by the number of B0 runs that retrieved it. Its place is 1 plus the number of "
+        "domains retrieved in more runs, so sources retrieved in the same number of runs share a place, marked "
+        "“tied”.",
+        "we report the Spearman correlation between the number of runs and the size of the effect, with tied values "
+        "given their average rank. If all those sources were retrieved in the same number of runs, or all had the "
+        "same effect, there is no correlation to report.",
+        # S2 (R87): una página o un subdominio cuenta solo sus propias URLs.
+        "A source given as a page or a subdomain counts only the runs that retrieved a URL inside it, not the runs of "
+        "its whole domain.",
+        # S3 (R89): el empate del líder va al primer nombre por orden alfabético, y se dice.
+        "In the public study, B0 also decides the analyzed brand, the leader: the brand Claude recommended in the "
+        "most B0 runs. If several brands tie, the first name alphabetically is analyzed, and the report and the "
+        "study name the others.",
+        # S7: un placebo se muestra con su intervalo y sin etiqueta.
+        "Its difference from the baseline is shown with a 95% interval and no label, as a reference for ordinary "
+        "run-to-run variation. If a placebo differs from the baseline as much as a source does, read that source's "
+        "effect with care.",
+        # S8: una etiqueta puede ir junto a un intervalo que toca el cero.
+        "Labels use q, which adjusts for testing several sources at a 10% false discovery rate, while each interval "
+        "is a 95% interval for that source alone. So a label can sit beside an interval that touches zero.",
+        # S6: la potencia, sin exagerar.
+        "runs per arm only large effects show: a 30-point change is detected roughly 6 to 9 times in 10, depending "
+        "on the baseline rate and on how many sources are tested. A smaller effect can be real and still not show.",
+    ):
+        assert needle in text, needle
+    assert "about 30 points" not in text and "reliably detectable" not in text
+    assert "Its effect is shown like the effect of a source" not in text
+
+
+def test_the_readme_states_the_power_without_overstating_it():
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert ("- With 30 runs per arm only large effects show: a 30-point change is detected roughly 6 to 9 times in "
+            "10, depending on the baseline rate and on how many sources are tested. A smaller effect can be real and "
+            "still not show.") in readme
+    assert ("Con 30 corridas por brazo solo se ven los efectos grandes: un cambio de 30 puntos se detecta de 6 a 9 "
+            "veces de cada 10, según la tasa base y cuántas fuentes se prueben.") in readme
+    assert "reliably detectable" not in readme and "se detectan efectos de unos 30 puntos" not in readme
 
 
 async def test_methodology_describes_the_three_kinds_of_alerts_and_the_leak_line_of_the_report():
