@@ -8,6 +8,7 @@
   <h1>Experiments</h1>
   <a class="button" href="/admin/new">New experiment</a>
 </div>
+{% if duplicate %}<p class="alert warn" role="status">That form was already submitted, so no second experiment was created. To launch another one, open New experiment.</p>{% endif %}
 {% if experiments %}
 <div class="table-wrap">
   <table>

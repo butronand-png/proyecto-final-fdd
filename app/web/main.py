@@ -6,6 +6,7 @@ contador de intentos por IP.
 """
 from __future__ import annotations
 
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -32,6 +33,7 @@ from app.web.security import (Hits, MemoryHits, RedisHits, check_password, clien
 WEB_DIR = Path(__file__).parent
 
 LOGIN_LIMIT, LOGIN_WINDOW_S = 10, 60  # más de 10 intentos por minuto desde una IP: 429
+FORM_ID_WINDOW_S = 3600  # un form_id lanza un solo experimento; otro envío con él en esta hora no lanza nada
 STOPPED = ("done", "error", "paused_budget")  # el progreso deja de actualizarse
 RESUMABLE = ("paused_budget", "error")
 CANCELLABLE = ("queued", "running", "paused_budget")
@@ -136,6 +138,7 @@ class ExperimentForm(BaseModel):
     respondería 422 antes de revisar el token (403) o de validar con el mensaje para el usuario (400)."""
 
     csrf: str = ""
+    form_id: str = ""
     query: str = ""
     brand: str = ""
     aliases: str = ""
@@ -183,9 +186,11 @@ def _demo_form(demo: dict) -> ExperimentForm:
 
 def _new_page(request: Request, form: ExperimentForm, *, estimate_form: ExperimentForm | None = None,
               error: str | None = None, status_code: int = 200) -> Response:
+    """El formulario, con un form_id nuevo en cada página: con él, el formulario lanza un solo experimento."""
     settings = _settings(request)
     return _render(request, "admin/new.html",
-                   {"form": form, "error": error, "demo_available": _recorded_demo(settings) is not None,
+                   {"form": form, "form_id": secrets.token_urlsafe(16), "error": error,
+                    "demo_available": _recorded_demo(settings) is not None,
                     **_estimate_context(settings, estimate_form)}, status_code=status_code)
 
 
@@ -208,8 +213,10 @@ def _back_to(exp_id: int) -> RedirectResponse:
 
 
 @admin.get("")
-async def experiment_list(request: Request) -> Response:
-    return _render(request, "admin/list.html", {"experiments": await _store(request).list_experiments()})
+async def experiment_list(request: Request, duplicate: bool = False) -> Response:
+    """Con `duplicate=1` llega el envío repetido de un formulario que ya lanzó su experimento: se avisa."""
+    return _render(request, "admin/list.html",
+                   {"experiments": await _store(request).list_experiments(), "duplicate": duplicate})
 
 
 @admin.get("/new")
@@ -236,6 +243,13 @@ async def create_experiment(request: Request, form: Annotated[ExperimentForm, Fo
         inputs = _validate(settings, form)
     except ValueError as e:
         return _new_page(request, form, error=str(e), status_code=400)
+    if not form.form_id:
+        return _new_page(request, form, error="The form is out of date. Check the inputs and launch again.",
+                         status_code=400)
+    # Un doble clic manda dos POST con el mismo form_id: solo el primero lo reclama (INCR de Redis es atómico).
+    # El token CSRF no sirve de llave porque es el mismo en toda la sesión.
+    if not await request.app.state.hits.hit(f"create:{form.form_id}", 1, FORM_ID_WINDOW_S):
+        return _see_other("/admin?duplicate=1")
     exp_id, _ = await store.create_experiment(
         query=inputs.query, brand=inputs.brand, brand_aliases=inputs.brand_aliases, competitors=inputs.competitors,
         sources=inputs.sources, engine_mode=settings.engine_mode, model=settings.engine_model,

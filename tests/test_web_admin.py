@@ -5,6 +5,7 @@ Las pruebas usan httpx con ASGITransport (no corre el lifespan: todo va inyectad
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import html
 import io
@@ -29,6 +30,7 @@ FIELDS = ("query", "brand", "aliases", "competitors", "sources")
 CSV_HEADER = "key,arm,kind,idx,status,recommended,n_results,leak,searches,stop_reason,cost_usd"
 CANCEL_NOTE = ("If the worker is running this experiment, stop it first (docker compose stop worker); "
                "otherwise it keeps going until its current phase ends.")
+DUPLICATE_NOTICE = "That form was already submitted, so no second experiment was created."
 DEMO = {"query": Q, "brand": "Monday", "brand_aliases": ["monday.com", "Monday CRM"],
         "competitors": ["HubSpot|HubSpot CRM", "Salesforce"], "sources": ["g2.com", "capterra.com"]}
 
@@ -80,6 +82,13 @@ def _form(token: str, **over) -> dict:
             "competitors": "HubSpot|HubSpot CRM\nSalesforce", "sources": "g2.com\ncapterra.com"}
     data.update(over)
     return data
+
+
+async def new_form(client: httpx.AsyncClient, **over) -> dict:
+    """`_form` con el token CSRF y el form_id de un formulario recién abierto en /admin/new, como el navegador."""
+    r = await client.get("/admin/new")
+    assert r.status_code == 200, r.text
+    return _form(_field(r.text, "csrf"), form_id=_field(r.text, "form_id"), **over)
 
 
 def _created_id(r: httpx.Response) -> int:
@@ -332,7 +341,7 @@ async def test_create_experiment_enqueues(store, tmp_path):
     queue = MemoryQueue()
     async with _client(_app(store, tmp_path, queue=queue)) as c:
         await login(c)
-        r = await c.post("/admin/experiments", data=_form(await csrf(c, "/admin/new")))
+        r = await c.post("/admin/experiments", data=await new_form(c))
         exp_id = _created_id(r)
         assert r.headers["location"] == f"/admin/experiments/{exp_id}"
         page = await c.get(r.headers["location"])
@@ -353,10 +362,56 @@ async def test_create_in_study_mode_keeps_brand_and_sources_empty(store, tmp_pat
     async with _client(_app(store, tmp_path, queue=queue)) as c:
         await login(c)
         r = await c.post("/admin/experiments",
-                         data=_form(await csrf(c, "/admin/new"), brand=" ", aliases="", competitors="", sources=""))
+                         data=await new_form(c, brand=" ", aliases="", competitors="", sources=""))
     e = await store.get_experiment(_created_id(r))
     assert (e["brand"], e["sources"], e["brand_aliases"]) == (None, [], [])
     assert e["est_cost_usd"] == pytest.approx(estimate_experiment_cost(0), abs=1e-4) and queue.ids == [e["id"]]
+
+
+@pytest.mark.db
+async def test_a_double_submit_creates_one_experiment(store, tmp_path):
+    queue = MemoryQueue()
+    async with _client(_app(store, tmp_path, queue=queue)) as c:
+        await login(c)
+        data = await new_form(c)
+        # Doble clic: dos POST iguales a la vez, con el mismo token CSRF (es de la sesión) y el mismo form_id.
+        pair = await asyncio.gather(*(c.post("/admin/experiments", data=data) for _ in range(2)))
+        again = await c.post("/admin/experiments", data=data)  # Atrás y otra vez "Launch experiment"
+        [exp] = await store.list_experiments()
+        assert [r.status_code for r in (*pair, again)] == [303] * 3
+        assert sorted(r.headers["location"] for r in (*pair, again)) == sorted(
+            [f"/admin/experiments/{exp['id']}", "/admin?duplicate=1", "/admin?duplicate=1"])
+        listed = (await c.get("/admin?duplicate=1")).text
+        assert DUPLICATE_NOTICE in listed and f'href="/admin/experiments/{exp["id"]}"' in listed
+        assert DUPLICATE_NOTICE not in (await c.get("/admin")).text
+        other = _created_id(await c.post("/admin/experiments", data=await new_form(c)))  # otro formulario sí lanza
+    assert queue.ids == [exp["id"], other]
+
+
+@pytest.mark.db
+async def test_each_form_has_its_own_form_id_and_a_rejected_post_leaves_it_unused(store, tmp_path):
+    queue = MemoryQueue()
+    async with _client(_app(store, tmp_path, queue=queue)) as c:
+        await login(c)
+        data = await new_form(c)
+        assert data["form_id"] and data["form_id"] != (await new_form(c))["form_id"]
+        rejected = await c.post("/admin/experiments", data={**data, "query": ""})
+        assert rejected.status_code == 400 and _field(rejected.text, "form_id") not in ("", data["form_id"])
+        exp_id = _created_id(await c.post("/admin/experiments", data=data))  # el 400 no gastó el form_id
+    assert queue.ids == [exp_id]
+
+
+@pytest.mark.db
+async def test_create_without_a_form_id_is_400(store, tmp_path):
+    queue = MemoryQueue()
+    async with _client(_app(store, tmp_path, queue=queue)) as c:
+        await login(c)
+        data = await new_form(c)
+        for missing in ({k: v for k, v in data.items() if k != "form_id"}, {**data, "form_id": ""}):
+            r = await c.post("/admin/experiments", data=missing)
+            assert r.status_code == 400 and "The form is out of date. Check the inputs and launch again." in r.text
+            assert _field(r.text, "form_id") and _field(r.text, "query") == Q  # vuelve con un form_id nuevo
+    assert await store.list_experiments() == [] and queue.ids == []
 
 
 @pytest.mark.db
@@ -489,8 +544,8 @@ async def test_create_applies_the_recorded_demo_arms_before_enqueueing(store, tm
     async with _client(_app(store, tmp_path, queue=queue)) as c:
         await login(c)
         filled = (await c.get("/admin/new?demo=1")).text
-        data = {n: _field(filled, n) for n in FIELDS}
-        exp_id = _created_id(await c.post("/admin/experiments", data={**data, "csrf": await csrf(c, "/admin/new")}))
+        data = {n: _field(filled, n) for n in (*FIELDS, "csrf", "form_id")}  # lo que manda el formulario lleno
+        exp_id = _created_id(await c.post("/admin/experiments", data=data))
     assert queue.ids == [exp_id] and queue.arms == ["B0", "PL:p3.com"]
     assert (await store.get_experiment(exp_id))["notes"] == ["recorded note"]
 
