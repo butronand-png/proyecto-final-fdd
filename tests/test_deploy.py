@@ -484,6 +484,20 @@ def test_readme_tells_to_run_every_script_that_writes_files_on_your_machine():
     assert sorted(re.findall(r"`(\w+)", sentence)) == sorted(writers)
 
 
+def test_readme_warns_that_the_tests_drop_the_schema_of_their_database():
+    """O1: TEST_DATABASE_URL apuntada a `app` borraría el estudio y la demo pagados; la guarda de conftest lo impide y
+    el README dice por qué."""
+    section = _readme().split("## Development and tests", 1)[1].split("\n## ", 1)[0]
+    assert "set `TEST_DATABASE_URL` to use another one" not in section
+    for needle in (
+        "`TEST_DATABASE_URL` points them at another database.",
+        "Never point it at `app`: the tests drop the schema of their database, with every table in it.",
+        "They stop before connecting unless the database's name has `test` as one of its parts separated by `_`, "
+        "such as `app_test` or `app_test_<label>`.",
+    ):
+        assert needle in section, needle
+
+
 def test_readme_covers_every_script_and_ends_with_the_spanish_summary():
     text = _readme()
     commands = ([f"scripts.{p.stem}" for p in SCRIPTS.glob("*.py") if p.stem != "__init__"]

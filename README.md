@@ -307,7 +307,7 @@ docker compose up -d db redis
 uv run pytest -q
 ```
 
-The tests use fake clients (`tests/fakes.py`) and never call the API. The database tests use a separate `app_test` database on the local Postgres (set `TEST_DATABASE_URL` to use another one), and they are skipped when Postgres isn't running.
+The tests use fake clients (`tests/fakes.py`) and never call the API. The database tests use a separate `app_test` database on the local Postgres, and they are skipped when Postgres isn't running. `TEST_DATABASE_URL` points them at another database. Never point it at `app`: the tests drop the schema of their database, with every table in it. They stop before connecting unless the database's name has `test` as one of its parts separated by `_`, such as `app_test` or `app_test_<label>`.
 
 ## Resumen en español
 
